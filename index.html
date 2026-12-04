@@ -605,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '7.9';
+const APP_VERSION = '8.0';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -3037,9 +3037,16 @@ function construirPdfCierrePeriodo(g, r){
           + 'queda es lo que Lazos pago y no cobro.');
   }
   if(g.ajuste){
-    parrafo('Aparte, el arqueo le ajusto al disponible ' + pdfMoney(g.ajuste)
-          + '. No toca la utilidad: no es perdida ni ganancia, es la caja '
-          + 'contada contra la caja calculada.');
+    parrafo(g.arqueo && g.arqueo.delPeriodo
+      ? 'El arqueo ' + g.arqueo.numero + ' del ' + g.arqueo.fecha + ', hecho '
+        + 'dentro de este periodo, le ajusto al disponible ' + pdfMoney(g.ajuste)
+        + '. No toca la utilidad: no es perdida ni ganancia, es la caja '
+        + 'contada contra la caja calculada.'
+      : 'El ajuste vigente de ' + pdfMoney(g.ajuste) + ' viene del arqueo '
+        + (g.arqueo ? g.arqueo.numero + ' del ' + g.arqueo.fecha : '')
+        + ', de ANTES de este periodo. Ya estaba contado al arrancar: no es de '
+        + 'este año, y aqui sale solo para que los numeros cierren contra lo '
+        + 'que de verdad hay. No toca la utilidad.');
   }
 
   titulo('RETIRO Y CAPITAL');
@@ -3725,8 +3732,20 @@ function calcularCierrePeriodo(desde, hasta){
   const disponible = saldosDisponiblesHasta(hasta);
   /* El ajuste del arqueo se muestra pero NO toca la utilidad: no es perdida
      ni ganancia, es la caja contada contra la caja calculada. Puesto dentro
-     del resultado se la comeria sin que nadie entienda por que. */
+     del resultado se la comeria sin que nadie entienda por que.
+
+     Y hay que decir DE CUANDO es. El ajuste esta anclado al ultimo arqueo y
+     es acumulado desde siempre, no del periodo: si el arqueo que lo fijo es
+     de hace un año, el cierre del año que viene volveria a mostrar el mismo
+     numero como si fuera suyo, y asi todos los años. Es viejo, ya estaba
+     contado al arrancar, y el periodo nuevo no tiene la culpa. */
+  const arqueoVigente = ultimoArqueoHasta(hasta);
   const ajuste = Math.round(ajustesDeArqueoHasta(hasta));
+  const arqueo = arqueoVigente ? {
+    numero: arqueoVigente.numero, fecha: arqueoVigente.fecha,
+    motivo: arqueoVigente.motivo || '',
+    delPeriodo: enRango(arqueoVigente.fecha, desde, hasta)
+  } : null;
 
   return {
     periodo: {desde: formatDMY(desde), hasta: formatDMY(hasta),
@@ -3753,7 +3772,7 @@ function calcularCierrePeriodo(desde, hasta){
               vigentes, vencidos, cancelados,
               tramos: tramos.map(t => ({...t, saldo: Math.round(t.saldo)}))},
     gastos: Math.round(gastos),
-    ajuste,
+    ajuste, arqueo,
     colocado: Math.round(delPeriodo.reduce((a,p) => a + p.monto, 0)),
     prestamosNuevos: delPeriodo.length,
     arrastre: {
@@ -6993,10 +7012,17 @@ function renderCierrePeriodo(){
       En partes iguales entre los ${g.socios} socios, venga de la cartera que venga.
     </p>
     ${g.ajuste ? `<div class="notice">
-      Aparte, el arqueo le ajustó al disponible ${formatMoney(g.ajuste)}.
+      ${g.arqueo && g.arqueo.delPeriodo
+        ? `El arqueo <b>${escapaHtml(g.arqueo.numero)}</b> del ${g.arqueo.fecha},
+           hecho dentro de este periodo, le ajustó al disponible
+           ${formatMoney(g.ajuste)}.`
+        : `El ajuste vigente de ${formatMoney(g.ajuste)} viene del arqueo
+           <b>${g.arqueo ? escapaHtml(g.arqueo.numero) : ''}</b>
+           ${g.arqueo ? 'del ' + g.arqueo.fecha : ''}, de <b>antes</b> de este
+           periodo. Ya estaba contado al arrancar: no es de este año, y aquí
+           sale solo para que los números cierren contra lo que de verdad hay.`}
       <b>No toca la utilidad</b>: no es pérdida ni ganancia, es la caja contada
-      contra la caja calculada. Se muestra para que los números cierren contra
-      lo que de verdad hay.</div>` : ''}
+      contra la caja calculada.</div>` : ''}
   </div>
 
   <div class="card">
