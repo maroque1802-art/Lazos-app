@@ -605,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '8.0';
+const APP_VERSION = '8.1';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -2965,10 +2965,17 @@ function construirPdfCierrePeriodo(g, r){
   if(g.arrastre.prestamos){
     fila('Prestamos del periodo anterior  (' + g.arrastre.prestamos + ', no cuentan aca)',
          pdfMoney(g.arrastre.interes));
+    /* Cuanto de ese interes entro de verdad este año. Sin esta linea el papel
+       mostraba solo lo pactado, y la plata que si entro quedaba invisible:
+       justo la que habria que decidir si se reparte o no. */
+    fila('   de eso, cobrado DENTRO de este periodo',
+         pdfMoney(g.arrastre.cobradoEnElPeriodo));
     parrafo('El interes de un prestamo marcado como arrastre se gano en el '
           + 'periodo anterior y ya se conto alla. Queda fuera del reparto para '
           + 'no repartirlo dos veces; el cliente lo sigue debiendo y su saldo '
-          + 'si esta en la cartera.');
+          + 'si esta en la cartera. Si el periodo anterior se llevo por caja '
+          + 'y nunca conto ese interes, esta plata no la ha contado nadie: '
+          + 'quitarle la marca de arrastre al prestamo la mete al reparto.');
   }
   if(!i.cuadra){
     c.ops.push(ROJO);
