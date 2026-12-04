@@ -605,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '7.7';
+const APP_VERSION = '7.8';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -626,10 +626,14 @@ const ARQUEOS = [];
 const OTROS_CARGOS = [];
 const RECIBOS = [];
 const CIERRES = [];
-/* Cierres de periodo ya guardados. Mientras la migracion 0016 no este
-   aplicada esto se queda vacio, y el periodo abierto arranca en el primer
-   prestamo. La pantalla de cierre funciona igual: por ahora solo calcula. */
+/* Cierres de periodo ya guardados, y el historial del patrimonio de cada
+   socio. Mientras la migracion 0016 no este aplicada esto se queda vacio: el
+   periodo abierto arranca en el primer prestamo, el capital de cada socio es
+   el inicial pelado, y el cierre se puede calcular e imprimir pero no
+   guardar. La pantalla lo dice en vez de fallar. */
 const CIERRES_PERIODO = [];
+const MOVS_CAPITAL = [];
+let HAY_CIERRE_PERIODO = false;
 /* Denominaciones de colon costarricense en circulacion, de mayor a menor. */
 const DENOMINACIONES = [20000, 10000, 5000, 2000, 1000, 500, 100, 50, 25, 10, 5];
 const SOLICITUDES = [];
@@ -689,7 +693,8 @@ const STATE = {
   recibosBusqueda: '', recibosDesde: '', recibosHasta: '',
   /* El cierre de periodo en pantalla. `reserva: null` quiere decir "todavia
      nadie la ha tocado, usa la sugerida". */
-  cierre: {hasta: '', base: 'cobrado', reserva: null, retiroPorSocio: 0}
+  cierre: {hasta: '', base: 'cobrado', reserva: null, retiroPorSocio: 0,
+           bolsa: 'efectivo', nota: ''}
 };
 
 
@@ -913,6 +918,34 @@ async function cargarTodo(){
       {id: r.id, puesto: Number(r.puesto), total: Number(r.total)}));
   }catch(e){ /* sin la 0014 no hay fila; se sigue */ }
 
+  /* El cierre de periodo y el patrimonio. Igual que la fila: si la 0016
+     todavia no esta, se sigue sin ellos. */
+  CIERRES_PERIODO.length = 0;
+  MOVS_CAPITAL.length = 0;
+  HAY_CIERRE_PERIODO = false;
+  try{
+    const [cp, mc] = await Promise.all([
+      sb.from('cierres_periodo').select('*').order('periodo_fin'),
+      sb.from('movimientos_capital').select('*').order('fecha')
+    ]);
+    if(cp.error || mc.error) throw (cp.error || mc.error);
+    (cp.data || []).forEach(r => CIERRES_PERIODO.push({
+      id: r.id, numero: r.numero,
+      periodoInicio: isoADmy(r.periodo_inicio), periodoFin: isoADmy(r.periodo_fin),
+      datos: r.datos || {},
+      utilidad: Number(r.utilidad || 0), reserva: Number(r.reserva || 0),
+      repartible: Number(r.repartible || 0), retirado: Number(r.retirado || 0),
+      capitalizado: Number(r.capitalizado || 0),
+      nota: r.nota || '', creadoPor: r.creado_por || ''
+    }));
+    (mc.data || []).forEach(r => MOVS_CAPITAL.push({
+      id: r.id, cierreId: r.cierre_id, socioId: r.socio_id,
+      fecha: isoADmy(r.fecha), tipo: r.tipo, monto: Number(r.monto),
+      bolsa: r.bolsa || '', nota: r.nota || ''
+    }));
+    HAY_CIERRE_PERIODO = true;
+  }catch(e){ /* sin la 0016 no hay cierres; se sigue */ }
+
   /* Cuanto pide la fila y cuanto hay para pagarla. Las dos cosas le hacen
      falta al socio ANTES de pedir, y ninguna la puede calcular el solo. */
   RESUMEN_FILA.hay = false;
@@ -1079,7 +1112,8 @@ function nuevoCodigoRegistro(){
 
 /* Todo lo que la sesión trajo consigo, para soltarlo al salir. */
 function olvidarDatos(){
-  [SEED.socios, SEED.prestamos, SEED.abonos, MOVS, RECIBOS, CIERRES,
+  [CIERRES_PERIODO, MOVS_CAPITAL,
+   SEED.socios, SEED.prestamos, SEED.abonos, MOVS, RECIBOS, CIERRES,
    SOLICITUDES, ACCESOS, BITACORA, MORAS, TRASPASOS, ARQUEOS, OTROS_CARGOS,
    MENSAJES, MENSAJES_DETALLE, MENSAJES_LEIDOS].forEach(a => { a.length = 0; });
   STATE.socioId = null; STATE.perfilId = null;
@@ -1451,6 +1485,58 @@ function calcResumen(){
 }
 function capitalInicialTotal(){ return SEED.socios.reduce((s,x)=>s+x.capital,0); }
 
+/* ---------- El patrimonio de cada socio ----------
+
+   `socios.capital_inicial` es la plata que los socios metieron de su bolsa, y
+   no se toca nunca: el cuadre de la caja se apoya en ella. Capitalizar una
+   utilidad no mueve un solo colon -esa plata ya esta adentro, en caja o en la
+   calle-, asi que subir esa columna romperia la igualdad en silencio.
+
+   El capital vigente se CALCULA:
+
+     capital = inicial + utilidad asignada + aportes - retiros
+
+   y todo eso vive en movimientos_capital. Lo unico que mueve caja de ahi es
+   el retiro (y el aporte); la utilidad asignada no mueve nada. */
+function movsCapitalHasta(hasta, socioId){
+  return MOVS_CAPITAL.filter(m =>
+    (socioId == null || m.socioId === socioId)
+    && (!hasta || parseDMY(m.fecha) <= hasta));
+}
+function sumaCapital(movs){
+  return movs.reduce((a,m) =>
+    a + (m.tipo === 'retiro' ? -m.monto : m.monto), 0);
+}
+function capitalDeSocio(socioId, hasta){
+  const so = SEED.socios.find(x => x.id === socioId);
+  return Math.round((so ? so.capital : 0) + sumaCapital(movsCapitalHasta(hasta, socioId)));
+}
+function capitalDeTodos(hasta){
+  return SEED.socios.reduce((a, so) => a + capitalDeSocio(so.id, hasta), 0);
+}
+/* Lo que de verdad salio o entro a la caja por el patrimonio. La utilidad
+   asignada no cuenta: no movio plata. */
+function capitalEnCajaHasta(hasta){
+  let efectivo = 0, bancos = 0;
+  movsCapitalHasta(hasta).forEach(m => {
+    if(m.tipo === 'utilidad_asignada') return;
+    const signo = m.tipo === 'retiro' ? -1 : 1;
+    if(m.bolsa === 'efectivo') efectivo += signo * m.monto;
+    else bancos += signo * m.monto;
+  });
+  return {efectivo, bancos, total: efectivo + bancos};
+}
+/* Lo aportado de verdad: el inicial mas los aportes posteriores. Es el termino
+   que usa el cuadre, y no lleva la utilidad asignada ni los retiros. */
+function capitalAportadoHasta(hasta){
+  return capitalInicialTotal() + movsCapitalHasta(hasta)
+    .filter(m => m.tipo === 'aporte').reduce((a,m) => a + m.monto, 0);
+}
+function retirosHasta(hasta){
+  return movsCapitalHasta(hasta)
+    .filter(m => m.tipo === 'retiro').reduce((a,m) => a + m.monto, 0);
+}
+
 /* ---------- Préstamos que vienen del periodo anterior ----------
    Su capital no se colocó en este periodo y su interés no se ganó en este
    periodo. El capital se corrige solo: el sistema lo cuenta como plata
@@ -1557,6 +1643,14 @@ function movimientoDeCajaDespues(desde, hasta){
   });
   const cg = costosDeCargosPorBolsa(desde, hasta);
   efectivo -= cg.efectivo; bancos -= cg.bancos;
+  /* Un retiro de utilidad saca plata de verdad; un aporte la mete. La
+     utilidad asignada que se queda adentro no mueve nada y no entra aqui. */
+  MOVS_CAPITAL.forEach(m => {
+    if(m.tipo === 'utilidad_asignada' || !dentro(m.fecha)) return;
+    const signo = m.tipo === 'retiro' ? -1 : 1;
+    if(m.bolsa === 'efectivo') efectivo += signo * m.monto;
+    else bancos += signo * m.monto;
+  });
   TRASPASOS.forEach(t => {
     if(!dentro(t.fecha)) return;
     if(t.desde === 'efectivo'){ efectivo -= t.monto; bancos += t.monto; }
@@ -2748,6 +2842,72 @@ async function marcarLeido(mensajeId){
 
 /* El corte en papel. Sale de las cifras guardadas en el mensaje, igual que
    la pantalla: el PDF de enero impreso en marzo dice lo mismo que en enero. */
+/* ---------- Guardar el cierre en firme ----------
+
+   Esto es lo unico que el cierre escribe, y escribe poco a proposito:
+
+     * una fila en cierres_periodo con la foto del periodo, para poder volver
+       a verla tal como se vio ese dia;
+     * por socio, su utilidad asignada;
+     * por socio, su retiro, si lo hubo.
+
+   Ningun saldo se toca. Ningun prestamo cambia. `socios.capital_inicial`
+   tampoco: el capital vigente se calcula sumando estos movimientos. Lo unico
+   que de verdad mueve plata es el retiro.
+
+   La capitalizacion no se anota: es lo que queda de la utilidad asignada
+   despues de restarle el retiro. Anotarla seria contar dos veces lo mismo. */
+async function guardarCierrePeriodo(o, g, r, bolsa, nota){
+  if(!HAY_CIERRE_PERIODO){
+    toast('Falta aplicar la migración 0016 en Supabase. Mientras tanto el cierre se puede calcular e imprimir, pero no guardar.');
+    return;
+  }
+  let numero = '';
+  await conGuardado(async () => {
+    const { data: num, error: eNum } = await sb.rpc('siguiente_cierre_periodo');
+    if(eNum) throw eNum;
+    numero = num;
+
+    const { data: fila, error } = await sb.from('cierres_periodo').insert({
+      numero,
+      periodo_inicio: dmyAIso(formatDMY(o.desde)),
+      periodo_fin:    dmyAIso(formatDMY(o.hasta)),
+      datos: {version: 1, periodo: g.periodo, interes: g.interes, cartera: g.cartera,
+              disponible: g.disponible, arrastre: g.arrastre, socios: g.socios,
+              colocado: g.colocado, prestamosNuevos: g.prestamosNuevos,
+              porSocio: g.porSocio, reparto: r},
+      utilidad: Math.round(r.base),
+      reserva: Math.round(r.reserva),
+      repartible: Math.round(r.repartible),
+      retirado: Math.round(r.retiroTotal),
+      capitalizado: Math.round(r.capitalizado),
+      nota: nota || '',
+      creado_por: 'Administrador'
+    }).select('id').single();
+    if(error) throw error;
+
+    const fecha = dmyAIso(formatDMY(o.hasta));
+    const filas = [];
+    SEED.socios.forEach(so => {
+      /* Va con su signo: un periodo con perdida le BAJA el capital a cada
+         socio, y eso tambien hay que poder anotarlo. */
+      if(r.porSocio !== 0){
+        filas.push({cierre_id: fila.id, socio_id: so.id, fecha,
+                    tipo: 'utilidad_asignada', monto: r.porSocio,
+                    nota: r.porSocio < 0 ? 'Pérdida del periodo' : ''});
+      }
+      if(r.retiroPorSocio > 0){
+        filas.push({cierre_id: fila.id, socio_id: so.id, fecha,
+                    tipo: 'retiro', monto: r.retiroPorSocio, bolsa});
+      }
+    });
+    if(filas.length){
+      const { error: e2 } = await sb.from('movimientos_capital').insert(filas);
+      if(e2) throw e2;
+    }
+  }, () => 'Cierre ' + numero + ' guardado. El periodo nuevo arranca al día siguiente.');
+}
+
 /* El borrador del cierre de periodo, para llevarlo a la junta en papel.
    Dice BORRADOR en grande a proposito: mientras no se guarde, esto no es un
    cierre, es una propuesta. */
@@ -3314,11 +3474,16 @@ function calcularCorteMensual(anio, mes){
   const costosAcum = OTROS_CARGOS.filter(vigentesHasta).reduce((a,cg)=>a+cg.costo, 0);
   const cargosAlClienteAcum = OTROS_CARGOS.filter(vigentesHasta)
     .reduce((a,cg)=>a+cg.montoCliente, 0);
+  /* El patrimonio entra por los dos lados y por eso la igualdad aguanta: un
+     retiro baja la caja y baja lo que los socios tienen puesto, por el mismo
+     monto. La utilidad asignada no aparece: no movio plata. */
+  const patrimonioEnCaja = capitalEnCajaHasta(hasta).total;
   const caja = capitalInicial - interesArrastrado + cobradoAcum - desembolsadoAcum
-             + ajustes - costosAcum;
+             + ajustes - costosAcum + patrimonioEnCaja;
   const izquierda = Math.round(caja + carteraCruda);
   const derecha = Math.round(capitalInicial + interesPactadoAcum + moraAcum
-                             + cargosAlClienteAcum - rebajasAcum + ajustes - costosAcum);
+                             + cargosAlClienteAcum - rebajasAcum + ajustes - costosAcum
+                             + patrimonioEnCaja);
 
   return {
     version: 1,
@@ -3502,7 +3667,7 @@ function calcularCierrePeriodo(desde, hasta){
   let cartera = 0, vencida = 0, provision = 0, vigentes = 0, vencidos = 0, cancelados = 0;
   const lineas = {};
   SEED.socios.forEach(so => { lineas[so.nombre] = {
-    socio: so.nombre, socioId: so.id, capital: so.capital,
+    socio: so.nombre, socioId: so.id, capital: capitalDeSocio(so.id, hasta),
     prestamos: 0, colocado: 0, saldo: 0, cobrado: 0, provision: 0}; });
 
   /* La cartera si los lleva: que su interes se haya ganado antes no quita
@@ -3567,7 +3732,7 @@ function calcularCierrePeriodo(desde, hasta){
                  bancos: Math.round(disponible.bancos),
                  total: Math.round(disponible.total)},
     socios,
-    capitalAportado: Math.round(capitalInicialTotal()),
+    capitalAportado: Math.round(capitalDeTodos(hasta)),
     porSocio: Object.values(lineas).map(l => ({
       ...l, saldo: Math.round(l.saldo), colocado: Math.round(l.colocado),
       cobrado: Math.round(l.cobrado), provision: Math.round(l.provision)}))
@@ -6576,7 +6741,8 @@ function opcionesDelCierre(){
   const desde = inicioDelPeriodoAbierto();
   const hasta = c.hasta ? parseDMY(c.hasta) : todayCutoff();
   return {desde, hasta, base: c.base || 'cobrado',
-          reserva: c.reserva, retiroPorSocio: c.retiroPorSocio || 0};
+          reserva: c.reserva, retiroPorSocio: c.retiroPorSocio || 0,
+          bolsa: c.bolsa || 'efectivo', nota: c.nota || ''};
 }
 
 /* La cabecera con las fechas. Va SIEMPRE, incluso cuando la fecha escogida no
@@ -6613,6 +6779,53 @@ function renderCabeceraCierre(o, aviso, dias){
     </div>
     ${aviso ? `<div class="notice warn">${aviso}</div>
       <button class="btn btn-ghost btn-sm no-print" data-action="reiniciar-cierre">Volver a lo sugerido</button>` : ''}
+  </div>`;
+}
+
+/* La confirmacion dice EXACTAMENTE lo que se va a escribir y lo que no. Un
+   cierre se hace una vez al año: mas vale leerlo entero antes. */
+function renderCierreFirmeModal(){
+  const o = opcionesDelCierre();
+  const g = calcularCierrePeriodo(o.desde, o.hasta);
+  const r = repartoDelCierre(g, o);
+  const siguiente = visperaDe(o.hasta); siguiente.setDate(siguiente.getDate() + 2);
+  return `<div class="overlay" data-action="cerrar-modal-bg">
+    <div class="modal" style="max-width:520px;">
+      <div class="modal-head"><h3>Cerrar el periodo</h3>
+        <button class="close-x" data-action="cerrar-modal">✕</button></div>
+
+      <p class="muted">Del <b>${g.periodo.desde}</b> al <b>${g.periodo.hasta}</b>.</p>
+
+      <h4>Lo que se va a anotar</h4>
+      <div class="cifras">
+        <div class=""><span class="k">${r.etiquetaBase}</span><span class="v">${formatMoney(r.base)}</span></div>
+        <div class=""><span class="k">Reserva aplicada<br><small>${r.pctReserva.toFixed(1)}% de lo pactado${r.pasaLaReserva ? ' · por debajo de la sugerida' : ''}</small></span><span class="v">− ${formatMoney(r.reserva)}</span></div>
+        <div class="fuerte"><span class="k">A cada uno de los ${g.socios} socios</span><span class="v">${formatMoney(r.porSocio)}</span></div>
+        <div class=""><span class="k">Retira cada socio<br><small>${r.retiroTotal > 0 ? (o.bolsa === 'efectivo' ? 'de la caja' : 'del banco') : 'nadie retira'}</small></span><span class="v">− ${formatMoney(r.retiroPorSocio)}</span></div>
+        <div class="fuerte"><span class="k">Le sube el capital a cada socio</span><span class="v">${formatMoney(r.subeCapital)}</span></div>
+      </div>
+
+      ${r.retiroTotal > 0 && !r.alcanzaLaCaja ? `<div class="notice warn">
+        <b>No alcanza la caja.</b> Faltan ${formatMoney(r.faltaEnCaja)}.
+        Se puede guardar igual, pero el disponible va a quedar en negativo.</div>` : ''}
+      ${r.porSocio < 0 ? `<div class="notice warn">
+        El periodo cierra con <b>pérdida</b>: a cada socio le baja el capital
+        en ${formatMoney(-r.porSocio)}.</div>` : ''}
+
+      <h4>Lo que NO se toca</h4>
+      <p class="muted" style="font-size:12.5px;">
+        Ningún saldo, ningún préstamo, ningún abono. Un préstamo que hoy debe
+        ${formatMoney(g.cartera.bruta ? g.cartera.bruta : 0)} entre todos,
+        mañana sigue debiendo lo mismo. El cierre solo mueve el patrimonio.</p>
+
+      <div class="notice">Después de guardar, el periodo nuevo arranca el
+        <b>${formatDMY(siguiente)}</b>.</div>
+
+      <div class="modal-pie">
+        <button class="btn btn-primary" data-action="guardar-cierre-periodo">Sí, cerrar el periodo</button>
+        <button class="btn btn-ghost" data-action="cerrar-modal">Mejor no</button>
+      </div>
+    </div>
   </div>`;
 }
 
@@ -6789,6 +7002,33 @@ function renderCierrePeriodo(){
       <button class="btn btn-primary" data-action="pdf-cierre-periodo">Imprimir el borrador</button>
       <button class="btn btn-ghost" data-action="reiniciar-cierre">Volver a lo sugerido</button>
     </div>
+  </div>
+
+  <div class="card">
+    <h3>Dejarlo en firme</h3>
+    ${!HAY_CIERRE_PERIODO ? `<div class="notice warn">
+      Todavía falta aplicar la <b>migración 0016</b> en Supabase. Hasta
+      entonces el cierre se puede calcular e imprimir cuantas veces haga
+      falta, pero no se puede guardar.</div>` : `
+      <p class="muted">Guardar el cierre no toca ningún saldo. Anota la foto
+        del periodo, le asigna a cada socio su parte y, si hay retiro, lo
+        descuenta de la caja. A partir de ahí el periodo nuevo arranca el día
+        siguiente, y esta pantalla ya no deja volver atrás de esa fecha.</p>
+      ${r.retiroTotal > 0 ? `<div class="field">
+        <label for="ci-bolsa">¿De dónde sale el retiro?</label>
+        <select id="ci-bolsa">
+          <option value="efectivo" ${o.bolsa==='efectivo'?'selected':''}>Efectivo (caja) · hay ${formatMoney(g.disponible.efectivo)}</option>
+          <option value="bancos" ${o.bolsa==='bancos'?'selected':''}>Bancos · hay ${formatMoney(g.disponible.bancos)}</option>
+        </select>
+      </div>` : ''}
+      <div class="field">
+        <label for="ci-nota">Nota (opcional)</label>
+        <input type="text" id="ci-nota" class="ci-campo" value="${escapaHtml(o.nota)}"
+               placeholder="Ej: aprobado en junta del 15/12/2026.">
+      </div>
+      <div class="no-print" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px;">
+        <button class="btn btn-primary" data-action="confirmar-cierre-periodo">Guardar el cierre en firme</button>
+      </div>`}
   </div>
 
   <div class="card">
@@ -7177,6 +7417,7 @@ function renderModal(){
   if(m.type==='desembolso') return renderDesembolsoModal(m.prestamoId);
   if(m.type==='solicitud-enviada') return renderSolicitudEnviadaModal(m);
   if(m.type==='cierre') return renderCierreModal(m.cierre);
+  if(m.type==='cierre-firme') return renderCierreFirmeModal();
   if(m.type==='rechazo') return renderMotivoModal('Rechazar abono', 'rechazar', m.movId);
   if(m.type==='reversa') return renderMotivoModal('Reversar abono', 'reversar', m.movId);
   if(m.type==='rechazo-solicitud') return renderMotivoModal('Rechazar solicitud de préstamo', 'rechazar-solicitud', m.solId);
@@ -7449,10 +7690,24 @@ document.addEventListener('click', async function(e){
     render(); return;
   }
   if(action==='reiniciar-cierre'){
-    STATE.cierre = {hasta:'', base:'cobrado', reserva:null, retiroPorSocio:0};
+    STATE.cierre = {hasta:'', base:'cobrado', reserva:null, retiroPorSocio:0,
+                    bolsa:'efectivo', nota:''};
     render(); return;
   }
   if(action==='pdf-cierre-periodo'){ abrirPdfCierrePeriodo(); return; }
+  if(action==='confirmar-cierre-periodo'){ STATE.modal = {type:'cierre-firme'}; render(); return; }
+  if(action==='guardar-cierre-periodo'){
+    t.disabled = true; t.textContent = 'Guardando...';
+    const o = opcionesDelCierre();
+    const g = calcularCierrePeriodo(o.desde, o.hasta);
+    STATE.modal = null;
+    await guardarCierrePeriodo(o, g, repartoDelCierre(g, o), o.bolsa, o.nota);
+    /* Despues de guardar, la pantalla arranca limpia en el periodo nuevo. */
+    STATE.cierre = {hasta:'', base:'cobrado', reserva:null, retiroPorSocio:0,
+                    bolsa:'efectivo', nota:''};
+    render();
+    return;
+  }
   if(action==='pdf-recibo'){ abrirPdfRecibo(t.dataset.numero, t.dataset.reimpresion==='1'); return; }
   if(action==='pdf-cierre'){ abrirPdfCierre(t.dataset.numero, t.dataset.reimpresion==='1'); return; }
   if(action==='pdf-reversa'){ abrirPdfReversa(t.dataset.mov); return; }
@@ -7800,6 +8055,7 @@ document.addEventListener('change', function(e){
      el numero se toma cuando la persona sale del campo, y no se repinta la
      pantalla entera a cada tecla. */
   if(e.target.id==='ci-base'){ STATE.cierre = {...STATE.cierre, base: e.target.value}; render(); return; }
+  if(e.target.id==='ci-bolsa'){ STATE.cierre = {...STATE.cierre, bolsa: e.target.value}; render(); return; }
   if(e.target.classList.contains('ci-campo')){
     const c = {...STATE.cierre};
     // El calendario devuelve AAAA-MM-DD; adentro todo anda en DD/MM/AAAA.
@@ -7807,6 +8063,7 @@ document.addEventListener('change', function(e){
     if(e.target.id==='ci-hasta') c.hasta = e.target.value ? inputDateToDmy(e.target.value) : '';
     if(e.target.id==='ci-reserva') c.reserva = e.target.value === '' ? null : Number(e.target.value);
     if(e.target.id==='ci-retiro') c.retiroPorSocio = Number(e.target.value) || 0;
+    if(e.target.id==='ci-nota') c.nota = e.target.value;
     STATE.cierre = c;
     render();
     return;
