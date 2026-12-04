@@ -559,7 +559,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '7.4';
+const APP_VERSION = '7.5';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -6492,23 +6492,13 @@ function opcionesDelCierre(){
           reserva: c.reserva, retiroPorSocio: c.retiroPorSocio || 0};
 }
 
-function renderCierrePeriodo(){
-  const o = opcionesDelCierre();
-  if(!(o.hasta instanceof Date) || isNaN(o.hasta)){
-    return `<div class="card"><h2>Cierre de periodo</h2>
-      <div class="notice warn">Escogé la fecha de cierre en el calendario.</div></div>`;
-  }
-  if(o.hasta < o.desde){
-    return `<div class="card"><h2>Cierre de periodo</h2>
-      <div class="notice warn">La fecha de cierre no puede ser anterior al arranque del periodo.</div></div>`;
-  }
-  const g = calcularCierrePeriodo(o.desde, o.hasta);
-  const r = repartoDelCierre(g, o);
-  const i = g.interes;
-  const pct = (100 * g.cartera.enRiesgo).toFixed(1) + '%';
+/* La cabecera con las fechas. Va SIEMPRE, incluso cuando la fecha escogida no
+   sirve: una pantalla de error que se lleva por delante el campo que hay que
+   corregir deja a la persona encerrada, sin manera de volver atras. */
+function renderCabeceraCierre(o, aviso, dias){
   const ultimo = CIERRES_PERIODO.length
     ? CIERRES_PERIODO[CIERRES_PERIODO.length-1] : null;
-
+  const hastaOk = (o.hasta instanceof Date) && !isNaN(o.hasta);
   return `
   <div class="card">
     <h2>Cierre de periodo</h2>
@@ -6528,13 +6518,33 @@ function renderCierrePeriodo(){
     <div class="field">
       <label for="ci-hasta">y se cierra el</label>
       <input type="date" id="ci-hasta" class="ci-campo"
-             value="${dmyAIso(formatDMY(o.hasta))}"
-             min="${dmyAIso(formatDMY(o.desde))}">
-      <span class="hint">Cierra el <b>${formatDMY(o.hasta)}</b> ·
-        ${g.periodo.dias} días de periodo.<br>
-        El arranque no se escoge: lo fija el cierre anterior.</span>
+             value="${hastaOk ? dmyToInputDate(formatDMY(o.hasta)) : ''}"
+             min="${dmyToInputDate(formatDMY(o.desde))}">
+      <span class="hint">${hastaOk && dias != null
+        ? 'Cierra el <b>' + formatDMY(o.hasta) + '</b> · ' + dias + ' días de periodo.<br>'
+        : ''}El arranque no se escoge: lo fija el cierre anterior.</span>
     </div>
-  </div>
+    ${aviso ? `<div class="notice warn">${aviso}</div>
+      <button class="btn btn-ghost btn-sm no-print" data-action="reiniciar-cierre">Volver a lo sugerido</button>` : ''}
+  </div>`;
+}
+
+function renderCierrePeriodo(){
+  const o = opcionesDelCierre();
+  if(!(o.hasta instanceof Date) || isNaN(o.hasta)){
+    return renderCabeceraCierre(o, 'Escogé la fecha de cierre en el calendario de arriba.');
+  }
+  if(o.hasta < o.desde){
+    return renderCabeceraCierre(o, `El cierre quedó en el <b>${formatDMY(o.hasta)}</b>,
+      antes de que arrancara el periodo (${formatDMY(o.desde)}). Escogé una fecha
+      del ${formatDMY(o.desde)} en adelante.`);
+  }
+  const g = calcularCierrePeriodo(o.desde, o.hasta);
+  const r = repartoDelCierre(g, o);
+  const i = g.interes;
+  const pct = (100 * g.cartera.enRiesgo).toFixed(1) + '%';
+
+  return renderCabeceraCierre(o, '', g.periodo.dias) + `
 
   <div class="card">
     <h3>Los intereses del periodo</h3>
@@ -7702,7 +7712,8 @@ document.addEventListener('change', function(e){
   if(e.target.classList.contains('ci-campo')){
     const c = {...STATE.cierre};
     // El calendario devuelve AAAA-MM-DD; adentro todo anda en DD/MM/AAAA.
-    if(e.target.id==='ci-hasta') c.hasta = e.target.value ? isoADmy(e.target.value) : '';
+    // Mismo traductor que usa la fecha del abono.
+    if(e.target.id==='ci-hasta') c.hasta = e.target.value ? inputDateToDmy(e.target.value) : '';
     if(e.target.id==='ci-reserva') c.reserva = e.target.value === '' ? null : Number(e.target.value);
     if(e.target.id==='ci-retiro') c.retiroPorSocio = Number(e.target.value) || 0;
     STATE.cierre = c;
