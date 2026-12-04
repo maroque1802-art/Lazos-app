@@ -605,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '7.8';
+const APP_VERSION = '7.9';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -3005,6 +3005,10 @@ function construirPdfCierrePeriodo(g, r){
 
   titulo('QUE SE REPARTE');
   fila(r.etiquetaBase, pdfMoney(r.base));
+  if(r.gastos){
+    fila('Gastos que pago Lazos en el periodo', '- ' + pdfMoney(r.gastos));
+    fila('Resultado del periodo', pdfMoney(r.resultado));
+  }
   fila('Reserva aplicada', '- ' + pdfMoney(r.reserva) + '   ('
        + r.pctReserva.toFixed(1) + '% de lo pactado)');
   fila('Utilidad a repartir', pdfMoney(r.repartible), true);
@@ -3024,6 +3028,18 @@ function construirPdfCierrePeriodo(g, r){
     parrafo('Se reparte sobre lo pactado: de esa plata hay '
           + pdfMoney(i.pendienteCierre) + ' que todavia esta en la calle. '
           + 'Lo que se retire sale de la caja igual.');
+  }
+
+  if(r.gastos){
+    parrafo('Lo que se le traslado al cliente (' + pdfMoney(g.interes.cargos)
+          + ') ya esta contado arriba como plata que el cliente debe. Por eso '
+          + 'el gasto se resta entero: lo trasladado se cancela solo, y lo que '
+          + 'queda es lo que Lazos pago y no cobro.');
+  }
+  if(g.ajuste){
+    parrafo('Aparte, el arqueo le ajusto al disponible ' + pdfMoney(g.ajuste)
+          + '. No toca la utilidad: no es perdida ni ganancia, es la caja '
+          + 'contada contra la caja calculada.');
   }
 
   titulo('RETIRO Y CAPITAL');
@@ -3693,8 +3709,24 @@ function calcularCierrePeriodo(desde, hasta){
     if(linea){ linea.saldo += saldo; linea.provision += reserva; }
   });
 
+  /* Lo que Lazos pago de su bolsa: comisiones, sellos, lo que sea. Entra por
+     los dos lados y por eso hay que mirarlo entero: el COSTO baja el
+     resultado, y lo que se le TRASLADA al cliente lo sube, porque es plata
+     que el cliente debe. Cuando se traslada lo mismo que costo, se cancelan y
+     no pasa nada; la diferencia es margen, o es perdida.
+
+     Sin esta resta, el repartible salia inflado por todo lo que Lazos pago y
+     no cobro. */
+  const gastos = OTROS_CARGOS
+    .filter(cg => !cg.anulado && cg.costo && enRango(cg.fecha, desde, hasta))
+    .reduce((a,cg) => a + cg.costo, 0);
+
   const socios = SEED.socios.length;
   const disponible = saldosDisponiblesHasta(hasta);
+  /* El ajuste del arqueo se muestra pero NO toca la utilidad: no es perdida
+     ni ganancia, es la caja contada contra la caja calculada. Puesto dentro
+     del resultado se la comeria sin que nadie entienda por que. */
+  const ajuste = Math.round(ajustesDeArqueoHasta(hasta));
 
   return {
     periodo: {desde: formatDMY(desde), hasta: formatDMY(hasta),
@@ -3720,6 +3752,8 @@ function calcularCierrePeriodo(desde, hasta){
               neta: Math.round(cartera - provision),
               vigentes, vencidos, cancelados,
               tramos: tramos.map(t => ({...t, saldo: Math.round(t.saldo)}))},
+    gastos: Math.round(gastos),
+    ajuste,
     colocado: Math.round(delPeriodo.reduce((a,p) => a + p.monto, 0)),
     prestamosNuevos: delPeriodo.length,
     arrastre: {
@@ -3743,11 +3777,14 @@ function calcularCierrePeriodo(desde, hasta){
    reserva se aplica de verdad y cuanto se lleva cada quien. */
 function repartoDelCierre(g, opciones){
   const base = opciones.base === 'pactado' ? g.interes.pactadoNeto : g.interes.cobrado;
+  /* El gasto se resta antes que la reserva: uno es plata que ya salio, la
+     otra es una precaucion por lo que puede no entrar. */
+  const resultado = base - g.gastos;
   /* La reserva es una SUGERENCIA. Si la junta decide otra, manda la de ella;
      si no ha dicho nada, arranca en la sugerida. */
   const reserva = opciones.reserva == null ? g.cartera.provision
                                            : Math.max(0, Math.round(opciones.reserva));
-  const repartible = base - reserva;
+  const repartible = resultado - reserva;
   const porSocio = g.socios ? Math.round(repartible / g.socios) : 0;
   const retiroPorSocio = Math.max(0, Math.round(opciones.retiroPorSocio || 0));
   const retiroTotal = retiroPorSocio * g.socios;
@@ -3766,7 +3803,8 @@ function repartoDelCierre(g, opciones){
   const pactado = g.interes.pactadoNeto;
   const pct = m => pactado > 0 ? (100 * m / pactado) : 0;
   return {
-    base, etiquetaBase: opciones.base === 'pactado'
+    base, gastos: g.gastos, resultado,
+    etiquetaBase: opciones.base === 'pactado'
       ? 'Interés pactado del periodo' : 'Interés cobrado en el periodo',
     reserva, reservaSugerida: g.cartera.provision,
     pactado,
@@ -6941,12 +6979,24 @@ function renderCierrePeriodo(){
 
     <div class="cifras">
       <div class=""><span class="k">${r.etiquetaBase}</span><span class="v">${formatMoney(r.base)}</span></div>
+      ${r.gastos ? `<div class=""><span class="k">Gastos que pagó Lazos<br><small>comisiones y demás, de este periodo</small></span><span class="v">− ${formatMoney(r.gastos)}</span></div>` : ''}
+      ${r.gastos ? `<div class=""><span class="k">Resultado del periodo</span><span class="v">${formatMoney(r.resultado)}</span></div>` : ''}
       <div class=""><span class="k">Reserva</span><span class="v">− ${formatMoney(r.reserva)}</span></div>
       <div class="fuerte"><span class="k">Utilidad a repartir</span><span class="v">${formatMoney(r.repartible)}<small>${formatMoney(r.porSocio)} por socio</small></span></div>
     </div>
+    ${r.gastos ? `<p class="muted" style="font-size:12.5px;">
+      Lo que se le trasladó al cliente (${formatMoney(g.interes.cargos)}) ya está
+      contado arriba como plata que el cliente debe. Por eso el gasto se resta
+      entero: lo trasladado se cancela solo, y lo que queda es lo que Lazos
+      pagó y no cobró.</p>` : ''}
     <p class="muted" style="font-size:12.5px;">
       En partes iguales entre los ${g.socios} socios, venga de la cartera que venga.
     </p>
+    ${g.ajuste ? `<div class="notice">
+      Aparte, el arqueo le ajustó al disponible ${formatMoney(g.ajuste)}.
+      <b>No toca la utilidad</b>: no es pérdida ni ganancia, es la caja contada
+      contra la caja calculada. Se muestra para que los números cierren contra
+      lo que de verdad hay.</div>` : ''}
   </div>
 
   <div class="card">
