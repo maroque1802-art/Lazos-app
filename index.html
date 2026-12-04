@@ -559,7 +559,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '7.3';
+const APP_VERSION = '7.4';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -643,7 +643,7 @@ const STATE = {
   recibosBusqueda: '', recibosDesde: '', recibosHasta: '',
   /* El cierre de periodo en pantalla. `reserva: null` quiere decir "todavia
      nadie la ha tocado, usa la sugerida". */
-  cierre: {desde: '', hasta: '', base: 'cobrado', reserva: null, retiroPorSocio: 0}
+  cierre: {hasta: '', base: 'cobrado', reserva: null, retiroPorSocio: 0}
 };
 
 
@@ -6482,7 +6482,11 @@ function renderOtrosCargos(){
    guardar un cierre de verdad. */
 function opcionesDelCierre(){
   const c = STATE.cierre;
-  const desde = c.desde ? parseDMY(c.desde) : inicioDelPeriodoAbierto();
+  /* El arranque del periodo no se escribe a mano: es el dia siguiente al
+     ultimo cierre, y mientras no haya ninguno, el dia del primer prestamo.
+     Dejarlo editable invitaba a mover el borde del periodo sin querer, que es
+     justo la manera de contar dos veces la misma utilidad. */
+  const desde = inicioDelPeriodoAbierto();
   const hasta = c.hasta ? parseDMY(c.hasta) : todayCutoff();
   return {desde, hasta, base: c.base || 'cobrado',
           reserva: c.reserva, retiroPorSocio: c.retiroPorSocio || 0};
@@ -6490,9 +6494,9 @@ function opcionesDelCierre(){
 
 function renderCierrePeriodo(){
   const o = opcionesDelCierre();
-  if(!(o.desde instanceof Date) || isNaN(o.desde) || !(o.hasta instanceof Date) || isNaN(o.hasta)){
+  if(!(o.hasta instanceof Date) || isNaN(o.hasta)){
     return `<div class="card"><h2>Cierre de periodo</h2>
-      <div class="notice warn">Revisá las fechas: tienen que ir en DD/MM/AAAA.</div></div>`;
+      <div class="notice warn">Escogé la fecha de cierre en el calendario.</div></div>`;
   }
   if(o.hasta < o.desde){
     return `<div class="card"><h2>Cierre de periodo</h2>
@@ -6516,19 +6520,19 @@ function renderCierrePeriodo(){
       préstamo de julio que todavía debe, sigue debiendo lo mismo el día
       después del cierre. Lo único que se mueve es el patrimonio.</p>
 
-    <div class="grid cols-2">
-      <div class="field">
-        <label for="ci-desde">El periodo arranca el</label>
-        <input type="text" id="ci-desde" class="ci-campo" value="${formatDMY(o.desde)}" placeholder="DD/MM/AAAA">
-        <span class="hint">${ultimo
-          ? 'Día siguiente al cierre ' + ultimo.numero + ' (' + ultimo.periodoFin + ').'
-          : 'Primer préstamo registrado. Todavía no hay cierres anteriores.'}</span>
-      </div>
-      <div class="field">
-        <label for="ci-hasta">y se cierra el</label>
-        <input type="text" id="ci-hasta" class="ci-campo" value="${formatDMY(o.hasta)}" placeholder="DD/MM/AAAA">
-        <span class="hint">${g.periodo.dias} días de periodo.</span>
-      </div>
+    <div class="cifras">
+      <div class=""><span class="k">El periodo arranca el<br><small>${ultimo
+        ? 'Día siguiente al cierre ' + escapaHtml(ultimo.numero) + ', del ' + ultimo.periodoFin
+        : 'Primer préstamo registrado. Todavía no hay cierres anteriores.'}</small></span><span class="v">${formatDMY(o.desde)}</span></div>
+    </div>
+    <div class="field">
+      <label for="ci-hasta">y se cierra el</label>
+      <input type="date" id="ci-hasta" class="ci-campo"
+             value="${dmyAIso(formatDMY(o.hasta))}"
+             min="${dmyAIso(formatDMY(o.desde))}">
+      <span class="hint">Cierra el <b>${formatDMY(o.hasta)}</b> ·
+        ${g.periodo.dias} días de periodo.<br>
+        El arranque no se escoge: lo fija el cierre anterior.</span>
     </div>
   </div>
 
@@ -7344,7 +7348,7 @@ document.addEventListener('click', async function(e){
     render(); return;
   }
   if(action==='reiniciar-cierre'){
-    STATE.cierre = {desde:'', hasta:'', base:'cobrado', reserva:null, retiroPorSocio:0};
+    STATE.cierre = {hasta:'', base:'cobrado', reserva:null, retiroPorSocio:0};
     render(); return;
   }
   if(action==='pdf-cierre-periodo'){ abrirPdfCierrePeriodo(); return; }
@@ -7697,8 +7701,8 @@ document.addEventListener('change', function(e){
   if(e.target.id==='ci-base'){ STATE.cierre = {...STATE.cierre, base: e.target.value}; render(); return; }
   if(e.target.classList.contains('ci-campo')){
     const c = {...STATE.cierre};
-    if(e.target.id==='ci-desde') c.desde = e.target.value.trim();
-    if(e.target.id==='ci-hasta') c.hasta = e.target.value.trim();
+    // El calendario devuelve AAAA-MM-DD; adentro todo anda en DD/MM/AAAA.
+    if(e.target.id==='ci-hasta') c.hasta = e.target.value ? isoADmy(e.target.value) : '';
     if(e.target.id==='ci-reserva') c.reserva = e.target.value === '' ? null : Number(e.target.value);
     if(e.target.id==='ci-retiro') c.retiroPorSocio = Number(e.target.value) || 0;
     STATE.cierre = c;
