@@ -2753,6 +2753,14 @@ function construirPdfCierrePeriodo(g, r){
   if(i.rebajas) fila('Rebajas por pronto pago', '- ' + pdfMoney(i.rebajas));
   fila('Cobrado en el periodo', '- ' + pdfMoney(i.cobrado), true);
   fila('Queda por cobrar de este periodo', pdfMoney(i.pendienteCierre), true);
+  if(g.arrastre.prestamos){
+    fila('Prestamos del periodo anterior  (' + g.arrastre.prestamos + ', no cuentan aca)',
+         pdfMoney(g.arrastre.interes));
+    parrafo('El interes de un prestamo marcado como arrastre se gano en el '
+          + 'periodo anterior y ya se conto alla. Queda fuera del reparto para '
+          + 'no repartirlo dos veces; el cliente lo sigue debiendo y su saldo '
+          + 'si esta en la cartera.');
+  }
   if(!i.cuadra){
     c.ops.push(ROJO);
     parrafo('Ojo: el rollo de intereses no cierra contra el saldo de la '
@@ -3335,7 +3343,14 @@ function inicioDelPeriodoAbierto(){
 /* El cuadro del periodo. `desde` y `hasta` son objetos Date. */
 function calcularCierrePeriodo(desde, hasta){
   const vispera = visperaDe(desde);
-  const vivos = SEED.prestamos.filter(p => parseDMY(p.fecha) <= hasta);
+  const todos = SEED.prestamos.filter(p => parseDMY(p.fecha) <= hasta);
+
+  /* Los de arrastre quedan fuera del cuadro de intereses. La marca dice que
+     su interes se gano en el periodo anterior; esa plata ya se conto alla,
+     y volver a repartirla seria repartirla dos veces. No se esconden: van en
+     su propia linea, aparte. */
+  const vivos = todos.filter(p => !p.arrastre);
+  const arrastrados = todos.filter(p => p.arrastre);
   const deAntes = vivos.filter(p => parseDMY(p.fecha) < desde);
   const delPeriodo = vivos.filter(p => enRango(p.fecha, desde, hasta));
 
@@ -3377,13 +3392,15 @@ function calcularCierrePeriodo(desde, hasta){
     socio: so.nombre, socioId: so.id, capital: so.capital,
     prestamos: 0, colocado: 0, saldo: 0, cobrado: 0, provision: 0}; });
 
-  vivos.forEach(p => {
+  /* La cartera si los lleva: que su interes se haya ganado antes no quita
+     que el cliente siga debiendo la plata hoy. */
+  todos.forEach(p => {
     const saldo = Math.max(0, Math.round(saldoCrudoHasta(p, hasta)));
     const linea = lineas[p.socio];
     if(linea){
       linea.prestamos++;
-      linea.cobrado += interesCobradoEntre(p, desde, hasta);
-      if(enRango(p.fecha, desde, hasta)) linea.colocado += p.monto;
+      if(!p.arrastre) linea.cobrado += interesCobradoEntre(p, desde, hasta);
+      if(!p.arrastre && enRango(p.fecha, desde, hasta)) linea.colocado += p.monto;
     }
     if(saldo <= 0){ cancelados++; return; }
     cartera += saldo;
@@ -3427,6 +3444,12 @@ function calcularCierrePeriodo(desde, hasta){
               tramos: tramos.map(t => ({...t, saldo: Math.round(t.saldo)}))},
     colocado: Math.round(delPeriodo.reduce((a,p) => a + p.monto, 0)),
     prestamosNuevos: delPeriodo.length,
+    arrastre: {
+      prestamos: arrastrados.length,
+      interes: Math.round(arrastrados.reduce((a,p) => a + p.intereses, 0)),
+      cobradoEnElPeriodo: Math.round(arrastrados.reduce((a,p) =>
+        a + interesCobradoEntre(p, desde, hasta), 0))
+    },
     disponible: {efectivo: Math.round(disponible.efectivo),
                  bancos: Math.round(disponible.bancos),
                  total: Math.round(disponible.total)},
@@ -6465,7 +6488,13 @@ function renderCierrePeriodo(){
       ${i.rebajas ? `<div class=""><span class="k">Rebajas por pronto pago</span><span class="v">− ${formatMoney(i.rebajas)}</span></div>` : ''}
       <div class="fuerte"><span class="k">Cobrado en el periodo</span><span class="v">− ${formatMoney(i.cobrado)}</span></div>
       <div class="fuerte"><span class="k">Queda por cobrar de este periodo</span><span class="v">${formatMoney(i.pendienteCierre)}</span></div>
+      ${g.arrastre.prestamos ? `<div class=""><span class="k">Préstamos del periodo anterior<br><small>${g.arrastre.prestamos} préstamo(s) marcados como arrastre · no cuentan acá</small></span><span class="v">${formatMoney(g.arrastre.interes)}<small>${formatMoney(g.arrastre.cobradoEnElPeriodo)} cobrados en el periodo</small></span></div>` : ''}
     </div>
+    ${g.arrastre.prestamos ? `<p class="muted" style="font-size:12.5px;">
+      El interés de un préstamo marcado como <b>arrastre</b> se ganó en el
+      periodo anterior y ya se contó allá. Queda fuera del reparto para no
+      repartirlo dos veces, pero el cliente lo sigue debiendo y por eso su
+      saldo sí está en la cartera de abajo.</p>` : ''}
     ${i.cuadra ? '' : `<div class="notice warn"><b>Ojo:</b> el rollo de intereses
       no cierra contra el saldo directo de la cartera, hay
       ${formatMoney(Math.abs(i.descuadre))} de diferencia. Algo le pasó a los
