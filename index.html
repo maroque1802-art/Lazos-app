@@ -347,6 +347,52 @@ th{background:var(--bg-alt); position:sticky; top:0; font-size:12px; text-transf
 .cuenta-tabla{font-size:12.5px; color:var(--text-muted); margin:0 0 6px;
   display:flex; align-items:center; gap:4px; flex-wrap:wrap;}
 tr:hover td{background:var(--bg-alt);}
+
+/* En el teléfono una tabla de ocho columnas no cabe, y arrastrarla de lado
+   arrastraba la pantalla entera con ella. Así que en pantalla angosta deja
+   de ser una tabla: cada fila se vuelve una tarjeta con sus etiquetas al
+   lado, y nada se sale del ancho.
+
+   Los títulos solo se quedan donde sirven para algo -las tablas que se
+   ordenan tocándolos-, convertidos en botones. En las demás estorban: la
+   etiqueta ya va en cada línea. */
+@media (max-width: 640px){
+  .table-wrap{overflow-x:visible; border:0; border-radius:0;}
+  .table-wrap table{display:block; min-width:0; width:100%;}
+  .table-wrap thead{display:block;}
+  .table-wrap thead tr{display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px;}
+  .table-wrap thead tr:first-child{display:none;}
+  .table-wrap table.ordenable thead tr:first-child{display:flex;}
+  .table-wrap thead th{display:block; position:static; border:0; background:transparent;
+    padding:5px 10px; text-transform:none; letter-spacing:0; font-size:12px;
+    white-space:normal; border-radius:999px;}
+  .table-wrap table.ordenable thead tr:first-child th{
+    border:1.5px solid var(--border); background:var(--bg-alt); cursor:pointer;}
+  .table-wrap table.ordenable thead tr:first-child th.activa{
+    background:var(--c-primary); border-color:var(--c-primary); color:#fff;}
+  .table-wrap .fila-filtros th{flex:1 1 44%; padding:0;}
+  .table-wrap .fila-filtros th:empty{display:none;}
+  .table-wrap .fila-filtros th::before{content:attr(data-col-nombre); display:block;
+    font-size:11px; color:var(--text-muted); margin-bottom:2px;}
+  .table-wrap tbody{display:block;}
+  .table-wrap tbody tr{display:block; border:1px solid var(--border);
+    border-radius:var(--radius-sm); margin:0 0 8px; padding:2px 10px; background:var(--card);}
+  .table-wrap tbody tr:hover td{background:transparent;}
+  .table-wrap tbody td{display:flex; justify-content:space-between; gap:14px;
+    white-space:normal; overflow-wrap:anywhere; text-align:right;
+    border:0; border-bottom:1px solid var(--border); padding:7px 0; min-width:0;}
+  .table-wrap tbody tr td:last-child{border-bottom:0;}
+  .table-wrap tbody td::before{content:attr(data-col); font-weight:700;
+    color:var(--text-muted); text-align:left; flex:0 0 auto; max-width:50%;}
+  .table-wrap tbody td.vacia{display:none;}
+}
+
+/* Dos candados contra el movimiento lateral. El de arriba quita el motivo:
+   ya no hay nada más ancho que la pantalla. Estos dos son por si queda algo:
+   que arrastrar de lado dentro de una caja con scroll no se contagie a la
+   página, y que la página no se mueva de lado aunque se contagie. */
+html{overscroll-behavior-x:none;}
+.table-wrap{overscroll-behavior-x:contain;}
 /* forms */
 .field{display:flex; flex-direction:column; gap:5px; margin-bottom:12px;}
 .field label{font-weight:700; font-size:13.5px;}
@@ -559,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '7.6';
+const APP_VERSION = '7.7';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -5800,7 +5846,7 @@ function renderTablero(){
     <h3>Por socio responsable</h3>
     <div class="table-wrap"><table>
       <thead><tr><th>Socio</th><th>Préstamos</th><th>Capital prestado (no cancelados)</th><th>Saldo por cobrar</th></tr></thead>
-      <tbody>${porSocio.map(s=>`<tr style="cursor:pointer" data-action="prestamos-del-socio" data-socio="${escapaHtml(s.socio)}" title="Ver los préstamos de ${escapaHtml(s.socio)}"><td>${s.socio}</td><td>${s.prestamos}</td><td>${formatMoney(s.capital)}</td><td>${formatMoney(s.saldo)}</td></tr>`).join('')}</tbody>
+      <tbody>${porSocio.map(s=>`<tr style="cursor:pointer" data-action="prestamos-del-socio" data-socio="${escapaHtml(s.socio)}" title="Ver los préstamos de ${escapaHtml(s.socio)}"><td data-col="Socio">${s.socio}</td><td data-col="Préstamos">${s.prestamos}</td><td data-col="Capital prestado">${formatMoney(s.capital)}</td><td data-col="Saldo por cobrar">${formatMoney(s.saldo)}</td></tr>`).join('')}</tbody>
     </table></div>
   </div>`;
 }
@@ -6063,7 +6109,14 @@ function cuerpoTabla(tabla){
   }
   return filas.map(f => {
     const attrs = t.opciones.filaAttrs ? t.opciones.filaAttrs(f) : '';
-    return `<tr ${attrs}>${t.columnas.map(c => `<td>${c.html ? c.html(f) : (f[c.k] == null ? '' : f[c.k])}</td>`).join('')}</tr>`;
+    return `<tr ${attrs}>${t.columnas.map(c => {
+      const v = c.html ? c.html(f) : (f[c.k] == null ? '' : f[c.k]);
+      /* El nombre de la columna viaja en la celda: en el teléfono no hay fila
+         de títulos arriba, y la etiqueta se pinta al lado del dato. Una celda
+         vacía no pinta ni la etiqueta. */
+      const vacia = String(v).trim() === '' ? ' class="vacia"' : '';
+      return `<td data-col="${escapaHtml(c.t)}"${vacia}>${v}</td>`;
+    }).join('')}</tr>`;
   }).join('');
 }
 /* El boton de quitar los filtros NO se vuelve a dibujar aqui: se esconde y se
@@ -6129,13 +6182,13 @@ function renderTablaOrdenable(tabla, columnas, filas, opciones){
       const sinCancelados = listas[c.k].includes('Cancelado')
         ? `<option value="!Cancelado"${filtroDe(tabla, c.k) === '!Cancelado' ? ' selected' : ''}>Sin cancelados</option>`
         : '';
-      return `<th class="th-filtro"><select class="filtro-tabla" data-tabla="${tabla}" data-col="${c.k}">
+      return `<th class="th-filtro" data-col-nombre="${escapaHtml(c.t)}"><select class="filtro-tabla" data-tabla="${tabla}" data-col="${c.k}">
         <option value="">Todos</option>
         ${sinCancelados}
         ${listas[c.k].map(v => `<option value="${escapaHtml(v)}"${v === filtroDe(tabla, c.k) ? ' selected' : ''}>${escapaHtml(v)}</option>`).join('')}
       </select></th>`;
     }
-    return `<th class="th-filtro"><input type="text" class="filtro-tabla" data-tabla="${tabla}" data-col="${c.k}"
+    return `<th class="th-filtro" data-col-nombre="${escapaHtml(c.t)}"><input type="text" class="filtro-tabla" data-tabla="${tabla}" data-col="${c.k}"
       value="${puesto}" placeholder="Filtrar" autocomplete="off"></th>`;
   }).join('');
 
@@ -6145,7 +6198,7 @@ function renderTablaOrdenable(tabla, columnas, filas, opciones){
       style="${hayFiltros(tabla) ? '' : 'display:none;'}"
       data-action="limpiar-filtros-tabla" data-tabla="${tabla}">Quitar los filtros</button>
   </div>
-  <div class="table-wrap"><table>
+  <div class="table-wrap"><table class="ordenable">
     <thead><tr>${encabezados}</tr><tr class="fila-filtros no-print">${filtros}</tr></thead>
     <tbody id="cuerpo-${tabla}">${cuerpoTabla(tabla)}</tbody></table></div>`;
 }
@@ -6429,7 +6482,7 @@ function renderTablaResumen(){
     <h3 style="margin-top:16px;">Por socio responsable</h3>
     <div class="table-wrap"><table>
       <thead><tr><th>Socio</th><th>Préstamos</th><th>Capital prestado (no cancelados)</th><th>Saldo por cobrar</th></tr></thead>
-      <tbody>${porSocio.map(s=>`<tr style="cursor:pointer" data-action="prestamos-del-socio" data-socio="${escapaHtml(s.socio)}" title="Ver los préstamos de ${escapaHtml(s.socio)}"><td>${s.socio}</td><td>${s.prestamos}</td><td>${formatMoney(s.capital)}</td><td>${formatMoney(s.saldo)}</td></tr>`).join('')}</tbody>
+      <tbody>${porSocio.map(s=>`<tr style="cursor:pointer" data-action="prestamos-del-socio" data-socio="${escapaHtml(s.socio)}" title="Ver los préstamos de ${escapaHtml(s.socio)}"><td data-col="Socio">${s.socio}</td><td data-col="Préstamos">${s.prestamos}</td><td data-col="Capital prestado">${formatMoney(s.capital)}</td><td data-col="Saldo por cobrar">${formatMoney(s.saldo)}</td></tr>`).join('')}</tbody>
     </table></div>`;
 }
 
@@ -6743,9 +6796,12 @@ function renderCierrePeriodo(){
     <div class="table-wrap"><table>
       <thead><tr><th>Socio</th><th>Préstamos</th><th>Colocado</th><th>Interés cobrado</th><th>Por cobrar</th><th>Reserva</th></tr></thead>
       <tbody>${g.porSocio.map(l=>`<tr>
-        <td>${escapaHtml(l.socio)}</td><td>${l.prestamos}</td>
-        <td>${formatMoney(l.colocado)}</td><td>${formatMoney(l.cobrado)}</td>
-        <td>${formatMoney(l.saldo)}</td><td>${formatMoney(l.provision)}</td></tr>`).join('')}
+        <td data-col="Socio">${escapaHtml(l.socio)}</td>
+        <td data-col="Préstamos">${l.prestamos}</td>
+        <td data-col="Colocado">${formatMoney(l.colocado)}</td>
+        <td data-col="Interés cobrado">${formatMoney(l.cobrado)}</td>
+        <td data-col="Por cobrar">${formatMoney(l.saldo)}</td>
+        <td data-col="Reserva">${formatMoney(l.provision)}</td></tr>`).join('')}
       </tbody>
     </table></div>
     <p class="muted" style="font-size:12.5px;">
@@ -6856,10 +6912,10 @@ function renderTraspasos(){
       <div class="table-wrap"><table>
         <thead><tr><th>N°</th><th>Fecha</th><th>De</th><th>A</th><th>Monto</th><th>Motivo</th></tr></thead>
         <tbody>${ultimos.map(t=>`<tr>
-          <td>${t.numero}</td><td>${t.fecha}</td>
-          <td>${t.desde==='efectivo'?'Caja':'Bancos'}</td>
-          <td>${t.hacia==='efectivo'?'Caja':'Bancos'}</td>
-          <td>${formatMoney(t.monto)}</td><td>${t.motivo}</td>
+          <td data-col="N°">${t.numero}</td><td data-col="Fecha">${t.fecha}</td>
+          <td data-col="De">${t.desde==='efectivo'?'Caja':'Bancos'}</td>
+          <td data-col="A">${t.hacia==='efectivo'?'Caja':'Bancos'}</td>
+          <td data-col="Monto">${formatMoney(t.monto)}</td><td data-col="Motivo">${t.motivo}</td>
         </tr>`).join('')}</tbody>
       </table></div>` : ''}
   </div>`;
@@ -6932,10 +6988,11 @@ function renderVencidos(){
       <div class="table-wrap"><table>
         <thead><tr><th>N°</th><th>Cliente</th><th>Socio</th><th>Venció</th><th>Atraso</th><th>Saldo</th><th>Mora a partir del</th></tr></thead>
         <tbody>${sinMoraAun.map(({p, mora})=>`<tr>
-          <td>${p.id}</td><td>${p.cliente}</td><td>${p.socio}</td><td>${p.vencimiento}</td>
-          <td>${mora.diasAtraso} ${mora.diasAtraso===1?'día':'días'}</td>
-          <td>${formatMoney(mora.saldo)}</td>
-          <td>${formatDMY(addMonthsSameDay(parseDMY(p.vencimiento), 1))}</td>
+          <td data-col="N°">${p.id}</td><td data-col="Cliente">${p.cliente}</td>
+          <td data-col="Socio">${p.socio}</td><td data-col="Venció">${p.vencimiento}</td>
+          <td data-col="Atraso">${mora.diasAtraso} ${mora.diasAtraso===1?'día':'días'}</td>
+          <td data-col="Saldo">${formatMoney(mora.saldo)}</td>
+          <td data-col="Mora a partir del">${formatDMY(addMonthsSameDay(parseDMY(p.vencimiento), 1))}</td>
         </tr>`).join('')}</tbody>
       </table></div>` : ''}
   </div>
