@@ -559,7 +559,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '7.5';
+const APP_VERSION = '7.6';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -1499,7 +1499,10 @@ function movimientoDeCajaDespues(desde, hasta){
   const dentro = f => { const d = parseDMY(f); return d > desde && (!hasta || d <= hasta); };
   MOVS.forEach(m => {
     if(m.estado !== 'aprobado' && m.estado !== 'aprobado_caja') return;
-    if(m.tipo === 'reversa' || !dentro(m.fecha)) return;
+    if(!dentro(m.fecha)) return;
+    /* La reversa SI entra: es el espejo en negativo del abono, con el mismo
+       metodo y fecha propia. Saltarsela dejaba la plata contada como recibida
+       aunque el abono se hubiera deshecho. */
     if(esMetodoEfectivo(m.metodo)) efectivo += m.monto; else bancos += m.monto;
   });
   SEED.prestamos.forEach(p => {
@@ -2824,7 +2827,10 @@ function construirPdfCierrePeriodo(g, r){
   if(r.limitaLaCaja) fila('Lo que la caja aguanta por socio', pdfMoney(r.topeCaja));
   fila('Sugerido para retirar', pdfMoney(r.retiroSugerido) + '   (sube el capital '
        + pdfMoney(r.subeCapitalSugerido) + ')', true);
+  /* Las tres lineas del movimiento de caja van juntas: la ultima es la
+     conclusion de las dos de arriba y sola en otra hoja no dice nada. */
   c.bajar(4);
+  c.asegurarEspacio(62);
   fila('Disponible al ' + g.periodo.hasta, pdfMoney(g.disponible.total));
   fila('Se retira entre todos  (' + pdfMoney(r.retiroPorSocio) + ' cada uno)',
        '- ' + pdfMoney(r.retiroTotal));
@@ -2835,27 +2841,46 @@ function construirPdfCierrePeriodo(g, r){
     parrafo('No alcanza la caja: faltan ' + pdfMoney(r.faltaEnCaja) + '.');
     c.ops.push(NEGRO);
   }
-  c.bajar(6);
-  c.asegurarEspacio(20);
-  c.texto('Socio', 9, 'F2', margen);
-  c.textoDerecha('Capital hoy      Su parte       Retira    Capital nuevo', 9, 'F2', pageW - margen);
-  c.bajar(14);
-  g.porSocio.forEach(l => {
+  /* El cuadro por socio, en columnas de verdad.
+
+     Antes los cuatro montos iban pegados en una sola cadena alineada a la
+     derecha, y los titulos en otra: cada renglon caia donde le daba la gana
+     segun el largo de sus numeros, y ninguno quedaba debajo de su titulo.
+     Ahora cada columna tiene su borde derecho fijo y todo se alinea contra
+     el: titulo y monto comparten el mismo borde, asi que quedan a plomo. */
+  const bordeDerecho = pageW - margen;
+  const anchoColumna = 93;
+  const columnas = [0, 1, 2, 3].map(n =>
+    bordeDerecho - (3 - n) * anchoColumna);
+  function renglon(nombre, valores, font){
     c.asegurarEspacio(16);
-    c.texto(l.socio, 9, 'F1', margen);
-    const nuevo = l.capital + r.porSocio - r.retiroPorSocio;
-    c.textoDerecha([pdfMoney(l.capital), pdfMoney(r.porSocio),
-                    pdfMoney(r.retiroPorSocio), pdfMoney(nuevo)].join('   '),
-                   9, 'F1', pageW - margen);
+    c.texto(nombre, 9, font, margen);
+    valores.forEach((v, n) => c.textoDerecha(v, 9, font, columnas[n]));
     c.bajar(14);
+  }
+
+  /* El cuadro entero pide su espacio de una vez: partido entre dos hojas, los
+     titulos se quedan en una y los montos en la otra. */
+  c.bajar(6);
+  c.asegurarEspacio(78 + g.porSocio.length * 14);
+  c.texto('Socio', 8.5, 'F2', margen);
+  ['Capital hoy', 'Su parte', 'Retira', 'Capital nuevo']
+    .forEach((t, n) => c.textoDerecha(t, 8.5, 'F2', columnas[n]));
+  c.bajar(13);
+  c.ops.push('0.80 0.86 0.83 RG'); c.linea(); c.ops.push('0.05 0.37 0.24 RG');
+  c.bajar(13);
+
+  g.porSocio.forEach(l => {
+    renglon(l.socio, [pdfMoney(l.capital), pdfMoney(r.porSocio),
+                      pdfMoney(r.retiroPorSocio),
+                      pdfMoney(l.capital + r.porSocio - r.retiroPorSocio)], 'F1');
   });
-  c.asegurarEspacio(18);
-  c.texto('Total', 9, 'F2', margen);
-  c.textoDerecha([pdfMoney(g.capitalAportado), pdfMoney(r.repartible),
-                  pdfMoney(r.retiroTotal),
-                  pdfMoney(g.capitalAportado + r.capitalizado)].join('   '),
-                 9, 'F2', pageW - margen);
-  c.bajar(18);
+  c.ops.push('0.80 0.86 0.83 RG'); c.linea(); c.ops.push('0.05 0.37 0.24 RG');
+  c.bajar(13);
+  renglon('Total', [pdfMoney(g.capitalAportado), pdfMoney(r.repartible),
+                    pdfMoney(r.retiroTotal),
+                    pdfMoney(g.capitalAportado + r.capitalizado)], 'F2');
+  c.bajar(6);
 
   return c.build();
 }
@@ -3091,10 +3116,19 @@ function enRango(fechaDmy, desde, hasta){
   const f = parseDMY(fechaDmy);
   return f >= desde && f <= hasta;
 }
+/* Todo lo aprobado de un prestamo hasta una fecha, REVERSAS INCLUIDAS.
+
+   Una reversa es el espejo en negativo del abono: misma cuenta, monto con el
+   signo cambiado, fecha propia. El abono original no se borra ni se marca, se
+   queda ahi. Asi que saltarse la reversa es quedarse con el abono solo: la
+   plata seguia contada como cobrada aunque se hubiera deshecho, el saldo del
+   cliente salia mas bajo de lo que debia y el interes cobrado, mas alto.
+
+   El tablero siempre las conto bien; estas cuentas no, y por eso las dos
+   pantallas podian no coincidir. */
 function movsAprobadosHasta(prestamoId, hasta){
   return MOVS.filter(m => mismoId(m.prestamoId, prestamoId)
     && (m.estado === 'aprobado' || m.estado === 'aprobado_caja')
-    && m.tipo !== 'reversa'
     && parseDMY(m.fecha) <= hasta);
 }
 /* Interés y mora efectivamente cobrados de un préstamo hasta una fecha:
@@ -3141,7 +3175,7 @@ function calcularCorteMensual(anio, mes){
   let cobradoMes = 0, rebajasMes = 0;
   MOVS.forEach(m => {
     if(m.estado !== 'aprobado' && m.estado !== 'aprobado_caja') return;
-    if(m.tipo === 'reversa') return;
+    // La reversa entra con su signo: un abono deshecho no es plata cobrada.
     if(!enRango(m.fecha, desde, hasta)) return;
     cobradoMes += m.monto;
     rebajasMes += (m.rebajaAplicada || 0);
