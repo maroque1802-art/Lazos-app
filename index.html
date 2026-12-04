@@ -559,7 +559,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '7.2';
+const APP_VERSION = '7.3';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -2778,11 +2778,35 @@ function construirPdfCierrePeriodo(g, r){
   });
   fila('Reserva sugerida', pdfMoney(g.cartera.provision), true);
 
+  titulo('DE DONDE SALE LA RESERVA SUGERIDA');
+  g.cartera.tramos.filter(t => t.prestamos && t.tasa > 0).forEach(t => {
+    fila(t.etiqueta + '   ' + pdfMoney(t.saldo) + ' x ' + Math.round(t.tasa*100) + '%',
+         pdfMoney(Math.round(t.saldo * t.tasa)));
+  });
+  fila('Reserva sugerida', pdfMoney(r.reservaSugerida) + '   ('
+       + r.pctSugerida.toFixed(1) + '% de lo pactado)', true);
+  if(r.reserva !== r.reservaSugerida){
+    fila('Reserva aplicada por la junta', pdfMoney(r.reserva) + '   ('
+         + r.pctReserva.toFixed(1) + '% de lo pactado)', true);
+  }
+  parrafo('Mientras mas viejo el atraso, mas alto el porcentaje que se guarda. '
+        + 'El porcentaje sobre lo pactado (' + pdfMoney(r.pactado) + ') es la '
+        + 'cifra que se compara de un año para otro: el monto solo no dice nada '
+        + 'si la cartera crecio.');
+
   titulo('QUE SE REPARTE');
   fila(r.etiquetaBase, pdfMoney(r.base));
-  fila('Reserva aplicada', '- ' + pdfMoney(r.reserva));
+  fila('Reserva aplicada', '- ' + pdfMoney(r.reserva) + '   ('
+       + r.pctReserva.toFixed(1) + '% de lo pactado)');
   fila('Utilidad a repartir', pdfMoney(r.repartible), true);
   fila('Por socio  (entre ' + g.socios + ')', pdfMoney(r.porSocio), true);
+  if(r.repartible < 0){
+    c.ops.push(ROJO);
+    parrafo('La reserva se come toda la utilidad: no queda nada que repartir, '
+          + 'y faltan ' + pdfMoney(-r.repartible) + ' para cubrirla. No es un '
+          + 'error, es lo que dice la cartera.');
+    c.ops.push(NEGRO);
+  }
   if(r.pasaLaReserva){
     parrafo('La reserva aplicada es menor que la sugerida de '
           + pdfMoney(r.reservaSugerida) + '. Fue decision de la junta.');
@@ -2794,9 +2818,18 @@ function construirPdfCierrePeriodo(g, r){
   }
 
   titulo('RETIRO Y CAPITAL');
+  parrafo('Es regla: todos los socios retiran lo mismo. Lo que no se retira se '
+        + 'queda adentro y pasa a ser capital.');
+  fila('Le toca a cada socio', pdfMoney(r.porSocio));
+  if(r.limitaLaCaja) fila('Lo que la caja aguanta por socio', pdfMoney(r.topeCaja));
+  fila('Sugerido para retirar', pdfMoney(r.retiroSugerido) + '   (sube el capital '
+       + pdfMoney(r.subeCapitalSugerido) + ')', true);
+  c.bajar(4);
   fila('Disponible al ' + g.periodo.hasta, pdfMoney(g.disponible.total));
-  fila('Se retira entre todos', '- ' + pdfMoney(r.retiroTotal));
-  fila('Se queda adentro y sube el capital', pdfMoney(r.capitalizado), true);
+  fila('Se retira entre todos  (' + pdfMoney(r.retiroPorSocio) + ' cada uno)',
+       '- ' + pdfMoney(r.retiroTotal));
+  fila('Se queda adentro y sube el capital  (' + pdfMoney(r.subeCapital) + ' cada uno)',
+       pdfMoney(r.capitalizado), true);
   if(r.retiroTotal && !r.alcanzaLaCaja){
     c.ops.push(ROJO);
     parrafo('No alcanza la caja: faltan ' + pdfMoney(r.faltaEnCaja) + '.');
@@ -3473,12 +3506,33 @@ function repartoDelCierre(g, opciones){
   const porSocio = g.socios ? Math.round(repartible / g.socios) : 0;
   const retiroPorSocio = Math.max(0, Math.round(opciones.retiroPorSocio || 0));
   const retiroTotal = retiroPorSocio * g.socios;
+
+  /* Cuanto se puede retirar sin quedarse sin caja. La utilidad puede estar
+     ganada y aun asi no haber con que pagarla: si el interes se pacto pero no
+     entro, esa plata esta en la calle. Manda el menor de los dos. */
+  const topeCaja = g.socios ? Math.floor(g.disponible.total / g.socios) : 0;
+  const limitaLaCaja = topeCaja < porSocio;
+  /* Se sugiere un numero redondo: esto se entrega en plata, no en decimales. */
+  const retiroSugerido = Math.max(0, Math.floor(Math.min(porSocio, topeCaja) / 1000) * 1000);
+  /* Que parte de lo pactado se esta guardando como reserva. Es la cifra con
+     la que la junta compara de un año para otro: el monto solo no dice nada
+     si la cartera crecio. Se calcula igual para la sugerida y para la que la
+     junta ponga a mano, asi el porcentaje nunca se pierde de vista. */
+  const pactado = g.interes.pactadoNeto;
+  const pct = m => pactado > 0 ? (100 * m / pactado) : 0;
   return {
     base, etiquetaBase: opciones.base === 'pactado'
       ? 'Interés pactado del periodo' : 'Interés cobrado en el periodo',
     reserva, reservaSugerida: g.cartera.provision,
+    pactado,
+    pctReserva: pct(reserva), pctSugerida: pct(g.cartera.provision),
     repartible, porSocio, retiroPorSocio, retiroTotal,
     capitalizado: repartible - retiroTotal,
+    topeCaja, limitaLaCaja, retiroSugerido,
+    /* Lo que le sube el capital a cada quien: su parte menos lo que se lleva.
+       El retiro es igual para todos, asi que esto tambien. */
+    subeCapital: porSocio - retiroPorSocio,
+    subeCapitalSugerido: porSocio - retiroSugerido,
     /* Retirar mas de lo que hay en caja no es una opcion, por muy ganada que
        este la utilidad: si el interes se pacto pero no entro, la plata esta
        en la calle, no en la gaveta. */
@@ -6536,10 +6590,24 @@ function renderCierrePeriodo(){
       <div class="field">
         <label for="ci-reserva">Reserva a aplicar</label>
         <input type="number" id="ci-reserva" class="ci-campo" min="0" step="1" value="${r.reserva}">
-        <span class="hint">Sugerida: ${formatMoney(r.reservaSugerida)}.
+        <span class="hint">Sugerida: ${formatMoney(r.reservaSugerida)} ·
+          <b>${r.pctSugerida.toFixed(1)}%</b> de los intereses pactados.
           ${STATE.cierre.reserva != null ? '<b>Puesta a mano.</b>' : ''}</span>
       </div>
     </div>
+
+    <h4>De dónde sale la reserva sugerida</h4>
+    <div class="cifras">
+      ${g.cartera.tramos.filter(t => t.prestamos && t.tasa > 0).map(t => `
+      <div class=""><span class="k">${t.etiqueta}<br><small>${t.prestamos} préstamo(s) · ${formatMoney(t.saldo)} × ${Math.round(t.tasa*100)}%</small></span><span class="v">${formatMoney(Math.round(t.saldo * t.tasa))}</span></div>`).join('')}
+      <div class="fuerte"><span class="k">Reserva sugerida</span><span class="v">${formatMoney(r.reservaSugerida)}<small>${r.pctSugerida.toFixed(1)}% de lo pactado</small></span></div>
+      ${r.reserva !== r.reservaSugerida ? `<div class="fuerte"><span class="k">Reserva aplicada por la junta</span><span class="v">${formatMoney(r.reserva)}<small>${r.pctReserva.toFixed(1)}% de lo pactado</small></span></div>` : ''}
+    </div>
+    <p class="muted" style="font-size:12.5px;">
+      Mientras más viejo el atraso, más alto el porcentaje que se guarda. El
+      porcentaje sobre lo pactado (${formatMoney(r.pactado)}) es la cifra que
+      se compara de un año para otro: el monto solo no dice nada si la cartera creció.
+    </p>
 
     ${o.base === 'pactado' ? `<div class="notice warn">
       Repartiendo sobre lo <b>pactado</b> se reparte plata que todavía no ha
@@ -6549,6 +6617,13 @@ function renderCierrePeriodo(){
     ${r.pasaLaReserva ? `<div class="notice warn">
       La reserva aplicada (${formatMoney(r.reserva)}) es menor que la sugerida
       (${formatMoney(r.reservaSugerida)}). Queda dicho.</div>` : ''}
+
+    ${r.repartible < 0 ? `<div class="notice warn">
+      <b>La reserva se come toda la utilidad.</b> Con ${formatMoney(r.reserva)}
+      de reserva contra ${formatMoney(r.base)} de base no queda nada que
+      repartir, y faltan ${formatMoney(-r.repartible)} para cubrirla. No es un
+      error: es lo que dice la cartera. La junta puede aplicar una reserva
+      menor, o no repartir este periodo.</div>` : ''}
 
     <div class="cifras">
       <div class=""><span class="k">${r.etiquetaBase}</span><span class="v">${formatMoney(r.base)}</span></div>
@@ -6565,9 +6640,23 @@ function renderCierrePeriodo(){
     <div class="field">
       <label for="ci-retiro">Cuánto retira cada socio</label>
       <input type="number" id="ci-retiro" class="ci-campo" min="0" step="1" value="${r.retiroPorSocio}">
-      <span class="hint">Lo que no se retira se queda adentro y pasa a ser capital.
-        Tope prudente: ${formatMoney(Math.max(0, r.porSocio))} por socio.</span>
+      <span class="hint"><b>Es regla: todos retiran lo mismo.</b>
+        Lo que no se retira se queda adentro y pasa a ser capital.</span>
     </div>
+
+    <div class="cifras">
+      <div class=""><span class="k">Le toca a cada socio</span><span class="v">${formatMoney(r.porSocio)}</span></div>
+      ${r.limitaLaCaja ? `<div class=""><span class="k">Lo que la caja aguanta<br><small>${formatMoney(g.disponible.total)} entre ${g.socios} socios</small></span><span class="v">${formatMoney(r.topeCaja)}</span></div>` : ''}
+      <div class="fuerte"><span class="k">Sugerido para retirar</span><span class="v">${formatMoney(r.retiroSugerido)}<small>el capital sube ${formatMoney(r.subeCapitalSugerido)}</small></span></div>
+    </div>
+    ${r.retiroPorSocio !== r.retiroSugerido ? `<div class="no-print" style="margin:8px 0 2px;">
+      <button class="btn btn-ghost btn-sm" data-action="usar-retiro-sugerido">Usar el sugerido (${formatMoney(r.retiroSugerido)})</button>
+    </div>` : ''}
+    ${r.limitaLaCaja ? `<div class="notice">
+      La utilidad está ganada, pero no toda está en la gaveta: retirar los
+      ${formatMoney(r.porSocio)} que le tocan a cada uno pide
+      ${formatMoney(r.porSocio * g.socios)} y hoy hay
+      ${formatMoney(g.disponible.total)}. El resto está en la calle.</div>` : ''}
 
     ${r.retiroTotal && !r.alcanzaLaCaja ? `<div class="notice warn">
       <b>No alcanza la caja.</b> Retirar ${formatMoney(r.retiroTotal)} entre
@@ -6581,8 +6670,8 @@ function renderCierrePeriodo(){
 
     <div class="cifras">
       <div class=""><span class="k">Disponible al ${g.periodo.hasta}</span><span class="v">${formatMoney(g.disponible.total)}</span></div>
-      <div class=""><span class="k">Se retira entre todos</span><span class="v">− ${formatMoney(r.retiroTotal)}</span></div>
-      <div class="fuerte"><span class="k">Se queda adentro y sube el capital</span><span class="v">${formatMoney(r.capitalizado)}</span></div>
+      <div class=""><span class="k">Se retira entre todos<br><small>${formatMoney(r.retiroPorSocio)} cada uno</small></span><span class="v">− ${formatMoney(r.retiroTotal)}</span></div>
+      <div class="fuerte"><span class="k">Se queda adentro y sube el capital<br><small>${formatMoney(r.subeCapital)} a cada socio</small></span><span class="v">${formatMoney(r.capitalizado)}</span></div>
     </div>
 
     <h4>El capital de cada socio</h4>
@@ -7248,6 +7337,12 @@ document.addEventListener('click', async function(e){
     render(); return;
   }
   if(action==='pdf-desembolso'){ abrirPdfDesembolso(t.dataset.prestamo, t.dataset.reimpresion==='1'); return; }
+  if(action==='usar-retiro-sugerido'){
+    const o = opcionesDelCierre();
+    const g = calcularCierrePeriodo(o.desde, o.hasta);
+    STATE.cierre = {...STATE.cierre, retiroPorSocio: repartoDelCierre(g, o).retiroSugerido};
+    render(); return;
+  }
   if(action==='reiniciar-cierre'){
     STATE.cierre = {desde:'', hasta:'', base:'cobrado', reserva:null, retiroPorSocio:0};
     render(); return;
