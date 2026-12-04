@@ -559,7 +559,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '7.1';
+const APP_VERSION = '7.2';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -580,6 +580,10 @@ const ARQUEOS = [];
 const OTROS_CARGOS = [];
 const RECIBOS = [];
 const CIERRES = [];
+/* Cierres de periodo ya guardados. Mientras la migracion 0016 no este
+   aplicada esto se queda vacio, y el periodo abierto arranca en el primer
+   prestamo. La pantalla de cierre funciona igual: por ahora solo calcula. */
+const CIERRES_PERIODO = [];
 /* Denominaciones de colon costarricense en circulacion, de mayor a menor. */
 const DENOMINACIONES = [20000, 10000, 5000, 2000, 1000, 500, 100, 50, 25, 10, 5];
 const SOLICITUDES = [];
@@ -636,7 +640,10 @@ const STATE = {
   orden: {},
   // Qué filtro tiene puesto cada columna: {prestamos:{estado:'Vigente'}, ...}
   filtros: {},
-  recibosBusqueda: '', recibosDesde: '', recibosHasta: ''
+  recibosBusqueda: '', recibosDesde: '', recibosHasta: '',
+  /* El cierre de periodo en pantalla. `reserva: null` quiere decir "todavia
+     nadie la ha tocado, usa la sugerida". */
+  cierre: {desde: '', hasta: '', base: 'cobrado', reserva: null, retiroPorSocio: 0}
 };
 
 
@@ -2692,6 +2699,134 @@ async function marcarLeido(mensajeId){
 
 /* El corte en papel. Sale de las cifras guardadas en el mensaje, igual que
    la pantalla: el PDF de enero impreso en marzo dice lo mismo que en enero. */
+/* El borrador del cierre de periodo, para llevarlo a la junta en papel.
+   Dice BORRADOR en grande a proposito: mientras no se guarde, esto no es un
+   cierre, es una propuesta. */
+function construirPdfCierrePeriodo(g, r){
+  const pageW = 612, pageH = 792, margen = 54;
+  const c = pdfLienzo(pageW, pageH, margen);
+  const VERDE = '0.05 0.37 0.24 rg', NEGRO = '0 0 0 rg', GRIS = '0.34 0.42 0.38 rg';
+  const ROJO = '0.72 0.11 0.11 rg';
+
+  function titulo(txt){
+    c.asegurarEspacio(60); c.bajar(12);
+    c.ops.push(VERDE); c.texto(txt, 12, 'F2', margen); c.ops.push(NEGRO);
+    c.bajar(8);
+    c.ops.push('0.80 0.86 0.83 RG'); c.linea(); c.ops.push('0.05 0.37 0.24 RG');
+    c.bajar(15);
+  }
+  function fila(k, v, fuerte){
+    c.asegurarEspacio(16);
+    c.texto(k, 9.5, fuerte ? 'F2' : 'F1', margen);
+    c.textoDerecha(v, 9.5, 'F2', pageW - margen);
+    c.bajar(15);
+  }
+  function parrafo(txt){
+    pdfEnvolver(txt, pageW - margen*2, 8.5).forEach(l => {
+      c.asegurarEspacio(13); c.texto(l, 8.5, 'F1', margen); c.bajar(12);
+    });
+    c.bajar(4);
+  }
+
+  c.logo(28); c.bajar(60);
+  c.ops.push(VERDE); c.texto('Cierre de periodo', 20, 'F2', margen); c.ops.push(NEGRO);
+  c.bajar(18);
+  c.ops.push(GRIS);
+  c.texto('Del ' + g.periodo.desde + ' al ' + g.periodo.hasta
+          + '  ·  ' + g.periodo.dias + ' dias', 9, 'F1', margen);
+  c.ops.push(NEGRO); c.bajar(18);
+
+  c.ops.push(ROJO);
+  c.texto('BORRADOR - no esta guardado', 11, 'F2', margen);
+  c.ops.push(NEGRO); c.bajar(16);
+  parrafo('No es borron y cuenta nueva. Los saldos siguen igual: un prestamo '
+        + 'que todavia debe, sigue debiendo lo mismo el dia despues del '
+        + 'cierre. Lo unico que se mueve es el patrimonio.');
+
+  const i = g.interes;
+  titulo('LOS INTERESES DEL PERIODO');
+  fila('Pendiente de cobro al arrancar', pdfMoney(i.pendienteInicio));
+  fila('Pactado en prestamos del periodo  (' + g.prestamosNuevos + ' prestamos)',
+       '+ ' + pdfMoney(i.pactadoNuevo));
+  if(i.mora)    fila('Mora aplicada', '+ ' + pdfMoney(i.mora));
+  if(i.cargos)  fila('Cargos trasladados al cliente', '+ ' + pdfMoney(i.cargos));
+  if(i.rebajas) fila('Rebajas por pronto pago', '- ' + pdfMoney(i.rebajas));
+  fila('Cobrado en el periodo', '- ' + pdfMoney(i.cobrado), true);
+  fila('Queda por cobrar de este periodo', pdfMoney(i.pendienteCierre), true);
+  if(!i.cuadra){
+    c.ops.push(ROJO);
+    parrafo('Ojo: el rollo de intereses no cierra contra el saldo de la '
+          + 'cartera, hay ' + pdfMoney(Math.abs(i.descuadre)) + ' de diferencia.');
+    c.ops.push(NEGRO);
+  }
+
+  titulo('LA CARTERA AL ' + g.periodo.hasta);
+  fila('Por cobrar', pdfMoney(g.cartera.bruta));
+  fila('De eso, vencido', pdfMoney(g.cartera.vencida) + '  ('
+       + (100*g.cartera.enRiesgo).toFixed(1) + '%)');
+  g.cartera.tramos.filter(t => t.prestamos).forEach(t => {
+    fila('   ' + t.etiqueta + '  (' + t.prestamos + ', reserva '
+         + Math.round(t.tasa*100) + '%)', pdfMoney(t.saldo));
+  });
+  fila('Reserva sugerida', pdfMoney(g.cartera.provision), true);
+
+  titulo('QUE SE REPARTE');
+  fila(r.etiquetaBase, pdfMoney(r.base));
+  fila('Reserva aplicada', '- ' + pdfMoney(r.reserva));
+  fila('Utilidad a repartir', pdfMoney(r.repartible), true);
+  fila('Por socio  (entre ' + g.socios + ')', pdfMoney(r.porSocio), true);
+  if(r.pasaLaReserva){
+    parrafo('La reserva aplicada es menor que la sugerida de '
+          + pdfMoney(r.reservaSugerida) + '. Fue decision de la junta.');
+  }
+  if(r.etiquetaBase.indexOf('pactado') !== -1){
+    parrafo('Se reparte sobre lo pactado: de esa plata hay '
+          + pdfMoney(i.pendienteCierre) + ' que todavia esta en la calle. '
+          + 'Lo que se retire sale de la caja igual.');
+  }
+
+  titulo('RETIRO Y CAPITAL');
+  fila('Disponible al ' + g.periodo.hasta, pdfMoney(g.disponible.total));
+  fila('Se retira entre todos', '- ' + pdfMoney(r.retiroTotal));
+  fila('Se queda adentro y sube el capital', pdfMoney(r.capitalizado), true);
+  if(r.retiroTotal && !r.alcanzaLaCaja){
+    c.ops.push(ROJO);
+    parrafo('No alcanza la caja: faltan ' + pdfMoney(r.faltaEnCaja) + '.');
+    c.ops.push(NEGRO);
+  }
+  c.bajar(6);
+  c.asegurarEspacio(20);
+  c.texto('Socio', 9, 'F2', margen);
+  c.textoDerecha('Capital hoy      Su parte       Retira    Capital nuevo', 9, 'F2', pageW - margen);
+  c.bajar(14);
+  g.porSocio.forEach(l => {
+    c.asegurarEspacio(16);
+    c.texto(l.socio, 9, 'F1', margen);
+    const nuevo = l.capital + r.porSocio - r.retiroPorSocio;
+    c.textoDerecha([pdfMoney(l.capital), pdfMoney(r.porSocio),
+                    pdfMoney(r.retiroPorSocio), pdfMoney(nuevo)].join('   '),
+                   9, 'F1', pageW - margen);
+    c.bajar(14);
+  });
+  c.asegurarEspacio(18);
+  c.texto('Total', 9, 'F2', margen);
+  c.textoDerecha([pdfMoney(g.capitalAportado), pdfMoney(r.repartible),
+                  pdfMoney(r.retiroTotal),
+                  pdfMoney(g.capitalAportado + r.capitalizado)].join('   '),
+                 9, 'F2', pageW - margen);
+  c.bajar(18);
+
+  return c.build();
+}
+
+function abrirPdfCierrePeriodo(){
+  const o = opcionesDelCierre();
+  const g = calcularCierrePeriodo(o.desde, o.hasta);
+  const r = repartoDelCierre(g, o);
+  const nombre = 'Cierre_borrador_' + formatDMY(o.hasta).replace(/\//g, '-') + '.pdf';
+  return entregarPdf(() => construirPdfCierrePeriodo(g, r), nombre, 'el borrador del cierre');
+}
+
 function construirPdfCorte(m, mio){
   const g = m.datos || {};
   const pageW = 612, pageH = 792, margen = 54;
@@ -3131,6 +3266,206 @@ function calcularCorteMensual(anio, mes){
 }
 const NOMBRE_MES = ['enero','febrero','marzo','abril','mayo','junio','julio',
                     'agosto','setiembre','octubre','noviembre','diciembre'];
+
+
+/* =========================================================
+   CIERRE DE PERIODO
+   =========================================================
+
+   Esto NO es un cambio de periodo contable ni un borron y cuenta nueva. Es el
+   cierre fiscal de la empresa: los saldos siguen igual. Un prestamo de julio
+   que todavia debe, sigue debiendo lo mismo el dia despues del cierre. Lo
+   unico que se mueve es el patrimonio: la utilidad del año se asigna, una
+   parte sale como retiro y el resto se queda y pasa a ser capital.
+
+   El periodo se delimita por FECHAS, no por la marca de arrastre: del dia
+   siguiente al cierre anterior hasta la fecha de este cierre. La marca de
+   arrastre fue una muleta de la carga del Excel y aqui no pinta nada.
+
+   De momento esto solo calcula y dibuja: no escribe nada. Son cierres de
+   practica, para ver si muestra lo que hace falta antes de tocar la base. */
+
+/* Vispera de una fecha: el dia anterior. Todo el cuadro del periodo se arma
+   restando "lo que habia la vispera del arranque" de "lo que hay al cierre". */
+function visperaDe(fecha){
+  const d = new Date(fecha);
+  d.setDate(d.getDate() - 1);
+  return d;
+}
+
+/* Cuanto interes de ESTE prestamo entro entre dos fechas. */
+function interesCobradoEntre(p, desde, hasta){
+  return interesCobradoHasta(p, hasta) - interesCobradoHasta(p, visperaDe(desde));
+}
+
+/* Lo que un prestamo tiene pendiente de INTERES a una fecha: todo lo que se
+   le cobra por encima del capital, menos lo que ya entro por encima del
+   capital. La mora y los cargos trasladados cuentan como interes: son plata
+   que el cliente debe y que no es el capital prestado. */
+function cargosAlClienteHasta(prestamoId, hasta){
+  return OTROS_CARGOS
+    .filter(cg => !cg.anulado && cg.prestamoId && mismoId(cg.prestamoId, prestamoId)
+                && parseDMY(cg.fecha) <= hasta)
+    .reduce((a, cg) => a + cg.montoCliente, 0);
+}
+function rebajasHasta(prestamoId, hasta){
+  return movsAprobadosHasta(prestamoId, hasta)
+    .reduce((a, m) => a + (m.rebajaAplicada || 0), 0);
+}
+function interesPendienteHasta(p, hasta){
+  const pactado = p.intereses + moraAplicadaHasta(p.id, hasta)
+                + cargosAlClienteHasta(p.id, hasta) - rebajasHasta(p.id, hasta);
+  return pactado - interesCobradoHasta(p, hasta);
+}
+
+/* Donde arranca el periodo abierto: el dia despues del ultimo cierre, o, si
+   nunca se ha cerrado, el dia del primer prestamo. */
+function inicioDelPeriodoAbierto(){
+  const cierres = CIERRES_PERIODO.slice().sort((a,b) =>
+    parseDMY(a.periodoFin) - parseDMY(b.periodoFin));
+  if(cierres.length){
+    const d = parseDMY(cierres[cierres.length-1].periodoFin);
+    d.setDate(d.getDate() + 1);
+    return d;
+  }
+  const fechas = SEED.prestamos.map(p => parseDMY(p.fecha)).filter(f => f && !isNaN(f));
+  return fechas.length ? new Date(Math.min.apply(null, fechas)) : new Date();
+}
+
+/* El cuadro del periodo. `desde` y `hasta` son objetos Date. */
+function calcularCierrePeriodo(desde, hasta){
+  const vispera = visperaDe(desde);
+  const vivos = SEED.prestamos.filter(p => parseDMY(p.fecha) <= hasta);
+  const deAntes = vivos.filter(p => parseDMY(p.fecha) < desde);
+  const delPeriodo = vivos.filter(p => enRango(p.fecha, desde, hasta));
+
+  /* --- El rollo del interes ---
+     pendiente al inicio + generado - rebajas - cobrado = pendiente al cierre
+     Se arma por partes y no restando dos saldos, para que la igualdad se
+     cumpla por construccion y no por casualidad. */
+  const pendienteInicio = deAntes.reduce((a,p) => a + interesPendienteHasta(p, vispera), 0);
+
+  const pactadoNuevo = delPeriodo.reduce((a,p) => a + p.intereses, 0);
+  const moraPeriodo = MORAS
+    .filter(m => !m.anulado && enRango(m.fecha, desde, hasta))
+    .reduce((a,m) => a + m.monto, 0);
+  const cargosPeriodo = OTROS_CARGOS
+    .filter(cg => !cg.anulado && cg.prestamoId && enRango(cg.fecha, desde, hasta))
+    .reduce((a,cg) => a + cg.montoCliente, 0);
+  const generado = pactadoNuevo + moraPeriodo + cargosPeriodo;
+
+  let rebajas = 0;
+  vivos.forEach(p => {
+    movsAprobadosHasta(p.id, hasta).forEach(m => {
+      if(enRango(m.fecha, desde, hasta)) rebajas += (m.rebajaAplicada || 0);
+    });
+  });
+
+  const cobrado = vivos.reduce((a,p) => a + interesCobradoEntre(p, desde, hasta), 0);
+  const pendienteCierre = pendienteInicio + generado - rebajas - cobrado;
+
+  /* La misma cifra contada por el otro lado. Si las dos no dan igual, algo le
+     paso a los datos y mas vale que la pantalla lo diga. */
+  const pendienteDirecto = vivos.reduce((a,p) => a + interesPendienteHasta(p, hasta), 0);
+
+  /* --- La cartera al cierre, con su antiguedad --- */
+  const tramos = ESCALA_PROVISION.map(t =>
+    ({etiqueta: t.etiqueta, tasa: t.tasa, saldo: 0, prestamos: 0}));
+  let cartera = 0, vencida = 0, provision = 0, vigentes = 0, vencidos = 0, cancelados = 0;
+  const lineas = {};
+  SEED.socios.forEach(so => { lineas[so.nombre] = {
+    socio: so.nombre, socioId: so.id, capital: so.capital,
+    prestamos: 0, colocado: 0, saldo: 0, cobrado: 0, provision: 0}; });
+
+  vivos.forEach(p => {
+    const saldo = Math.max(0, Math.round(saldoCrudoHasta(p, hasta)));
+    const linea = lineas[p.socio];
+    if(linea){
+      linea.prestamos++;
+      linea.cobrado += interesCobradoEntre(p, desde, hasta);
+      if(enRango(p.fecha, desde, hasta)) linea.colocado += p.monto;
+    }
+    if(saldo <= 0){ cancelados++; return; }
+    cartera += saldo;
+    const vencio = parseDMY(p.vencimiento) < hasta;
+    const atraso = vencio ? Math.max(0, daysBetween(parseDMY(p.vencimiento), hasta)) : 0;
+    if(vencio){ vencidos++; vencida += saldo; } else { vigentes++; }
+    const t = tramoProvision(atraso);
+    const fila = tramos.find(x => x.etiqueta === t.etiqueta);
+    fila.saldo += saldo; fila.prestamos++;
+    const reserva = Math.round(saldo * t.tasa);
+    provision += reserva;
+    if(linea){ linea.saldo += saldo; linea.provision += reserva; }
+  });
+
+  const socios = SEED.socios.length;
+  const disponible = saldosDisponiblesHasta(hasta);
+
+  return {
+    periodo: {desde: formatDMY(desde), hasta: formatDMY(hasta),
+              dias: daysBetween(desde, hasta) + 1},
+    interes: {
+      pendienteInicio: Math.round(pendienteInicio),
+      pactadoNuevo: Math.round(pactadoNuevo),
+      mora: Math.round(moraPeriodo),
+      cargos: Math.round(cargosPeriodo),
+      generado: Math.round(generado),
+      rebajas: Math.round(rebajas),
+      cobrado: Math.round(cobrado),
+      pendienteCierre: Math.round(pendienteCierre),
+      /* Lo pactado del periodo, neto de rebajas: la otra base posible del
+         reparto. Es lo que se gano en papel, este cobrado o no. */
+      pactadoNeto: Math.round(generado - rebajas),
+      cuadra: Math.abs(pendienteCierre - pendienteDirecto) < 1,
+      descuadre: Math.round(pendienteCierre - pendienteDirecto)
+    },
+    cartera: {bruta: Math.round(cartera), vencida: Math.round(vencida),
+              enRiesgo: cartera > 0 ? vencida / cartera : 0,
+              provision: Math.round(provision),
+              neta: Math.round(cartera - provision),
+              vigentes, vencidos, cancelados,
+              tramos: tramos.map(t => ({...t, saldo: Math.round(t.saldo)}))},
+    colocado: Math.round(delPeriodo.reduce((a,p) => a + p.monto, 0)),
+    prestamosNuevos: delPeriodo.length,
+    disponible: {efectivo: Math.round(disponible.efectivo),
+                 bancos: Math.round(disponible.bancos),
+                 total: Math.round(disponible.total)},
+    socios,
+    capitalAportado: Math.round(capitalInicialTotal()),
+    porSocio: Object.values(lineas).map(l => ({
+      ...l, saldo: Math.round(l.saldo), colocado: Math.round(l.colocado),
+      cobrado: Math.round(l.cobrado), provision: Math.round(l.provision)}))
+  };
+}
+
+/* Lo que la junta decide encima del cuadro: de que base se reparte, cuanta
+   reserva se aplica de verdad y cuanto se lleva cada quien. */
+function repartoDelCierre(g, opciones){
+  const base = opciones.base === 'pactado' ? g.interes.pactadoNeto : g.interes.cobrado;
+  /* La reserva es una SUGERENCIA. Si la junta decide otra, manda la de ella;
+     si no ha dicho nada, arranca en la sugerida. */
+  const reserva = opciones.reserva == null ? g.cartera.provision
+                                           : Math.max(0, Math.round(opciones.reserva));
+  const repartible = base - reserva;
+  const porSocio = g.socios ? Math.round(repartible / g.socios) : 0;
+  const retiroPorSocio = Math.max(0, Math.round(opciones.retiroPorSocio || 0));
+  const retiroTotal = retiroPorSocio * g.socios;
+  return {
+    base, etiquetaBase: opciones.base === 'pactado'
+      ? 'Interés pactado del periodo' : 'Interés cobrado en el periodo',
+    reserva, reservaSugerida: g.cartera.provision,
+    repartible, porSocio, retiroPorSocio, retiroTotal,
+    capitalizado: repartible - retiroTotal,
+    /* Retirar mas de lo que hay en caja no es una opcion, por muy ganada que
+       este la utilidad: si el interes se pacto pero no entro, la plata esta
+       en la calle, no en la gaveta. */
+    alcanzaLaCaja: retiroTotal <= g.disponible.total,
+    faltaEnCaja: Math.max(0, retiroTotal - g.disponible.total),
+    /* Repartir por encima de la reserva es decision de la junta, pero que
+       quede dicho en la pantalla. */
+    pasaLaReserva: opciones.reserva != null && reserva < g.cartera.provision
+  };
+}
 
 
 /* =========================================================
@@ -4094,7 +4429,7 @@ function renderHeader(){
 
 const ADMIN_TABS = [
   ['tablero','Tablero'], ['aprobar','Por aprobar'], ['registrarSocio','Registrar a nombre de socio'],
-  ['cierreCaja','Cierre de caja'], ['solicitudes','Solicitudes de préstamo'], ['tablas','Tablas'], ['vencidos','Vencidos'], ['mensajes','Mensajes'], ['accesos','Accesos'], ['config','Configuración']
+  ['cierreCaja','Cierre de caja'], ['solicitudes','Solicitudes de préstamo'], ['tablas','Tablas'], ['vencidos','Vencidos'], ['cierrePeriodo','Cierre de periodo'], ['mensajes','Mensajes'], ['accesos','Accesos'], ['config','Configuración']
 ];
 const SOCIO_TABS = [ ['cartera','Mi cartera'], ['registrar','Registrar abono'], ['solicitar','Solicitar préstamo'], ['reportes','Reportes'], ['bandeja','Bandeja'] ];
 
@@ -4112,7 +4447,7 @@ function renderBottomNav(){
 }
 /* Los mismos iconos que tenia la barra de abajo, ahora en el menu lateral. */
 const ICONOS_ADMIN = {tablero:'📊', aprobar:'✅', registrarSocio:'➕', cierreCaja:'💰',
-  solicitudes:'📥', tablas:'📑', vencidos:'⏰', mensajes:'✉️', accesos:'👤', config:'⚙️'};
+  solicitudes:'📥', tablas:'📑', vencidos:'⏰', cierrePeriodo:'🧮', mensajes:'✉️', accesos:'👤', config:'⚙️'};
 
 function renderScreen(){
   if(STATE.role==='socio'){
@@ -4132,6 +4467,7 @@ function renderScreen(){
     if(STATE.screen==='solicitudes') return renderSolicitarPrestamo(true) + renderSolicitudesAdmin();
     if(STATE.screen==='tablas') return renderTablas();
     if(STATE.screen==='vencidos') return renderVencidos();
+    if(STATE.screen==='cierrePeriodo') return renderCierrePeriodo();
     if(STATE.screen==='mensajes') return renderMensajesAdmin() + renderReportes();
     if(STATE.screen==='reportes') return renderReportes();
     if(STATE.screen==='mensaje') return renderMensajeAbierto(STATE.screenParams.id);
@@ -6060,6 +6396,199 @@ function renderOtrosCargos(){
   </div>`;
 }
 
+/* =========================================================
+   PANTALLA · CIERRE DE PERIODO
+   =========================================================
+   Por ahora son cierres de PRACTICA: calcula, dibuja y arma el PDF, pero no
+   escribe nada. La idea es poder correrlo cuantas veces haga falta, cambiarle
+   la base y la reserva, y ver si dice lo que la junta necesita ver antes de
+   guardar un cierre de verdad. */
+function opcionesDelCierre(){
+  const c = STATE.cierre;
+  const desde = c.desde ? parseDMY(c.desde) : inicioDelPeriodoAbierto();
+  const hasta = c.hasta ? parseDMY(c.hasta) : todayCutoff();
+  return {desde, hasta, base: c.base || 'cobrado',
+          reserva: c.reserva, retiroPorSocio: c.retiroPorSocio || 0};
+}
+
+function renderCierrePeriodo(){
+  const o = opcionesDelCierre();
+  if(!(o.desde instanceof Date) || isNaN(o.desde) || !(o.hasta instanceof Date) || isNaN(o.hasta)){
+    return `<div class="card"><h2>Cierre de periodo</h2>
+      <div class="notice warn">Revisá las fechas: tienen que ir en DD/MM/AAAA.</div></div>`;
+  }
+  if(o.hasta < o.desde){
+    return `<div class="card"><h2>Cierre de periodo</h2>
+      <div class="notice warn">La fecha de cierre no puede ser anterior al arranque del periodo.</div></div>`;
+  }
+  const g = calcularCierrePeriodo(o.desde, o.hasta);
+  const r = repartoDelCierre(g, o);
+  const i = g.interes;
+  const pct = (100 * g.cartera.enRiesgo).toFixed(1) + '%';
+  const ultimo = CIERRES_PERIODO.length
+    ? CIERRES_PERIODO[CIERRES_PERIODO.length-1] : null;
+
+  return `
+  <div class="card">
+    <h2>Cierre de periodo</h2>
+    <div class="notice"><b>Esto es un cierre de práctica.</b> Calcula, muestra
+      y se puede imprimir, pero <b>no guarda nada</b> ni le toca el capital a
+      nadie. Corrélo las veces que haga falta.</div>
+
+    <p class="muted">No es borrón y cuenta nueva. Los saldos siguen igual: un
+      préstamo de julio que todavía debe, sigue debiendo lo mismo el día
+      después del cierre. Lo único que se mueve es el patrimonio.</p>
+
+    <div class="grid cols-2">
+      <div class="field">
+        <label for="ci-desde">El periodo arranca el</label>
+        <input type="text" id="ci-desde" class="ci-campo" value="${formatDMY(o.desde)}" placeholder="DD/MM/AAAA">
+        <span class="hint">${ultimo
+          ? 'Día siguiente al cierre ' + ultimo.numero + ' (' + ultimo.periodoFin + ').'
+          : 'Primer préstamo registrado. Todavía no hay cierres anteriores.'}</span>
+      </div>
+      <div class="field">
+        <label for="ci-hasta">y se cierra el</label>
+        <input type="text" id="ci-hasta" class="ci-campo" value="${formatDMY(o.hasta)}" placeholder="DD/MM/AAAA">
+        <span class="hint">${g.periodo.dias} días de periodo.</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Los intereses del periodo</h3>
+    <div class="cifras">
+      <div class=""><span class="k">Pendiente de cobro al arrancar</span><span class="v">${formatMoney(i.pendienteInicio)}</span></div>
+      <div class=""><span class="k">Pactado en préstamos del periodo<br><small>${g.prestamosNuevos} préstamos, ${formatMoney(g.colocado)} colocados</small></span><span class="v">+ ${formatMoney(i.pactadoNuevo)}</span></div>
+      ${i.mora ? `<div class=""><span class="k">Mora aplicada</span><span class="v">+ ${formatMoney(i.mora)}</span></div>` : ''}
+      ${i.cargos ? `<div class=""><span class="k">Cargos trasladados al cliente</span><span class="v">+ ${formatMoney(i.cargos)}</span></div>` : ''}
+      ${i.rebajas ? `<div class=""><span class="k">Rebajas por pronto pago</span><span class="v">− ${formatMoney(i.rebajas)}</span></div>` : ''}
+      <div class="fuerte"><span class="k">Cobrado en el periodo</span><span class="v">− ${formatMoney(i.cobrado)}</span></div>
+      <div class="fuerte"><span class="k">Queda por cobrar de este periodo</span><span class="v">${formatMoney(i.pendienteCierre)}</span></div>
+    </div>
+    ${i.cuadra ? '' : `<div class="notice warn"><b>Ojo:</b> el rollo de intereses
+      no cierra contra el saldo directo de la cartera, hay
+      ${formatMoney(Math.abs(i.descuadre))} de diferencia. Algo le pasó a los
+      datos y conviene mirarlo antes de cerrar.</div>`}
+    <p class="muted" style="font-size:12.5px;">
+      <b>Pactado</b> es lo que se ganó en papel; <b>cobrado</b> es lo que de
+      verdad entró. De cada ₡100 pactados en el periodo entraron
+      ₡${i.pactadoNeto > 0 ? Math.round(100 * i.cobrado / i.pactadoNeto) : 0}.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>La cartera al ${g.periodo.hasta}</h3>
+    <div class="cifras">
+      <div class=""><span class="k">Por cobrar</span><span class="v">${formatMoney(g.cartera.bruta)}</span></div>
+      <div class=""><span class="k">De eso, vencido</span><span class="v">${formatMoney(g.cartera.vencida)} · ${pct}</span></div>
+      <div class=""><span class="k">Préstamos vigentes / vencidos / cancelados</span><span class="v">${g.cartera.vigentes} · ${g.cartera.vencidos} · ${g.cartera.cancelados}</span></div>
+      ${g.cartera.tramos.filter(t=>t.prestamos).map(t=>`
+      <div class=""><span class="k">${t.etiqueta}<br><small>${t.prestamos} préstamo(s), reserva ${Math.round(t.tasa*100)}%</small></span><span class="v">${formatMoney(t.saldo)}<small>reserva ${formatMoney(Math.round(t.saldo*t.tasa))}</small></span></div>`).join('')}
+      <div class="fuerte"><span class="k">Reserva sugerida</span><span class="v">${formatMoney(g.cartera.provision)}</span></div>
+    </div>
+    <p class="muted" style="font-size:12.5px;">
+      La reserva es una <b>sugerencia</b>, no una regla: mientras más viejo el
+      atraso, menos probable es cobrarlo. La junta decide cuánta aplicar.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>Qué se reparte</h3>
+    <div class="grid cols-2">
+      <div class="field">
+        <label for="ci-base">Repartir sobre</label>
+        <select id="ci-base">
+          <option value="cobrado" ${o.base==='cobrado'?'selected':''}>Interés cobrado · ${formatMoney(i.cobrado)}</option>
+          <option value="pactado" ${o.base==='pactado'?'selected':''}>Interés pactado · ${formatMoney(i.pactadoNeto)}</option>
+        </select>
+        <span class="hint">Decisión de la junta directiva.</span>
+      </div>
+      <div class="field">
+        <label for="ci-reserva">Reserva a aplicar</label>
+        <input type="number" id="ci-reserva" class="ci-campo" min="0" step="1" value="${r.reserva}">
+        <span class="hint">Sugerida: ${formatMoney(r.reservaSugerida)}.
+          ${STATE.cierre.reserva != null ? '<b>Puesta a mano.</b>' : ''}</span>
+      </div>
+    </div>
+
+    ${o.base === 'pactado' ? `<div class="notice warn">
+      Repartiendo sobre lo <b>pactado</b> se reparte plata que todavía no ha
+      entrado: de los ${formatMoney(i.pactadoNeto)} pactados, hay
+      ${formatMoney(i.pendienteCierre)} en la calle. Lo que se retire sale de
+      la caja igual.</div>` : ''}
+    ${r.pasaLaReserva ? `<div class="notice warn">
+      La reserva aplicada (${formatMoney(r.reserva)}) es menor que la sugerida
+      (${formatMoney(r.reservaSugerida)}). Queda dicho.</div>` : ''}
+
+    <div class="cifras">
+      <div class=""><span class="k">${r.etiquetaBase}</span><span class="v">${formatMoney(r.base)}</span></div>
+      <div class=""><span class="k">Reserva</span><span class="v">− ${formatMoney(r.reserva)}</span></div>
+      <div class="fuerte"><span class="k">Utilidad a repartir</span><span class="v">${formatMoney(r.repartible)}<small>${formatMoney(r.porSocio)} por socio</small></span></div>
+    </div>
+    <p class="muted" style="font-size:12.5px;">
+      En partes iguales entre los ${g.socios} socios, venga de la cartera que venga.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>Retiro y capital</h3>
+    <div class="field">
+      <label for="ci-retiro">Cuánto retira cada socio</label>
+      <input type="number" id="ci-retiro" class="ci-campo" min="0" step="1" value="${r.retiroPorSocio}">
+      <span class="hint">Lo que no se retira se queda adentro y pasa a ser capital.
+        Tope prudente: ${formatMoney(Math.max(0, r.porSocio))} por socio.</span>
+    </div>
+
+    ${r.retiroTotal && !r.alcanzaLaCaja ? `<div class="notice warn">
+      <b>No alcanza la caja.</b> Retirar ${formatMoney(r.retiroTotal)} entre
+      todos deja un faltante de ${formatMoney(r.faltaEnCaja)}: hoy hay
+      ${formatMoney(g.disponible.total)} disponibles
+      (${formatMoney(g.disponible.efectivo)} en efectivo,
+      ${formatMoney(g.disponible.bancos)} en banco).</div>` : ''}
+    ${r.retiroPorSocio > r.porSocio ? `<div class="notice warn">
+      Cada socio estaría retirando más de su parte
+      (${formatMoney(r.porSocio)}): la diferencia sale del capital.</div>` : ''}
+
+    <div class="cifras">
+      <div class=""><span class="k">Disponible al ${g.periodo.hasta}</span><span class="v">${formatMoney(g.disponible.total)}</span></div>
+      <div class=""><span class="k">Se retira entre todos</span><span class="v">− ${formatMoney(r.retiroTotal)}</span></div>
+      <div class="fuerte"><span class="k">Se queda adentro y sube el capital</span><span class="v">${formatMoney(r.capitalizado)}</span></div>
+    </div>
+
+    <h4>El capital de cada socio</h4>
+    <div class="cifras">
+      ${g.porSocio.map(l => {
+        const nuevo = l.capital + r.porSocio - r.retiroPorSocio;
+        const sube = nuevo - l.capital;
+        return `<div class=""><span class="k">${escapaHtml(l.socio)}<br><small>hoy ${formatMoney(l.capital)} · ${sube >= 0 ? '+' : '−'} ${formatMoney(Math.abs(sube))}</small></span><span class="v">${formatMoney(nuevo)}</span></div>`;
+      }).join('')}
+      <div class="fuerte"><span class="k">Capital de todos</span><span class="v">${formatMoney(g.capitalAportado + r.capitalizado)}<small>hoy ${formatMoney(g.capitalAportado)}</small></span></div>
+    </div>
+
+    <div class="no-print" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px;">
+      <button class="btn btn-primary" data-action="pdf-cierre-periodo">Imprimir el borrador</button>
+      <button class="btn btn-ghost" data-action="reiniciar-cierre">Volver a lo sugerido</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Lo que cada socio puso y cobró</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Socio</th><th>Préstamos</th><th>Colocado</th><th>Interés cobrado</th><th>Por cobrar</th><th>Reserva</th></tr></thead>
+      <tbody>${g.porSocio.map(l=>`<tr>
+        <td>${escapaHtml(l.socio)}</td><td>${l.prestamos}</td>
+        <td>${formatMoney(l.colocado)}</td><td>${formatMoney(l.cobrado)}</td>
+        <td>${formatMoney(l.saldo)}</td><td>${formatMoney(l.provision)}</td></tr>`).join('')}
+      </tbody>
+    </table></div>
+    <p class="muted" style="font-size:12.5px;">
+      Cada socio responde por su cartera, pero la utilidad se reparte igual
+      entre todos: esta tabla es para ver de dónde salió, no para repartir por ella.
+    </p>
+  </div>`;
+}
+
 function renderArqueo(){
   const s = saldosDisponibles();
   const aq = s.arqueo;
@@ -6690,6 +7219,11 @@ document.addEventListener('click', async function(e){
     render(); return;
   }
   if(action==='pdf-desembolso'){ abrirPdfDesembolso(t.dataset.prestamo, t.dataset.reimpresion==='1'); return; }
+  if(action==='reiniciar-cierre'){
+    STATE.cierre = {desde:'', hasta:'', base:'cobrado', reserva:null, retiroPorSocio:0};
+    render(); return;
+  }
+  if(action==='pdf-cierre-periodo'){ abrirPdfCierrePeriodo(); return; }
   if(action==='pdf-recibo'){ abrirPdfRecibo(t.dataset.numero, t.dataset.reimpresion==='1'); return; }
   if(action==='pdf-cierre'){ abrirPdfCierre(t.dataset.numero, t.dataset.reimpresion==='1'); return; }
   if(action==='pdf-reversa'){ abrirPdfReversa(t.dataset.mov); return; }
@@ -7033,6 +7567,20 @@ document.addEventListener('change', function(e){
     return;
   }
 
+  /* Los campos del cierre de periodo. Se escucha 'change' y no 'input': asi
+     el numero se toma cuando la persona sale del campo, y no se repinta la
+     pantalla entera a cada tecla. */
+  if(e.target.id==='ci-base'){ STATE.cierre = {...STATE.cierre, base: e.target.value}; render(); return; }
+  if(e.target.classList.contains('ci-campo')){
+    const c = {...STATE.cierre};
+    if(e.target.id==='ci-desde') c.desde = e.target.value.trim();
+    if(e.target.id==='ci-hasta') c.hasta = e.target.value.trim();
+    if(e.target.id==='ci-reserva') c.reserva = e.target.value === '' ? null : Number(e.target.value);
+    if(e.target.id==='ci-retiro') c.retiroPorSocio = Number(e.target.value) || 0;
+    STATE.cierre = c;
+    render();
+    return;
+  }
   if(e.target.id==='traspaso-desde'){
     const otra = document.getElementById('traspaso-hacia');
     if(otra) otra.value = e.target.value === 'efectivo' ? 'Bancos' : 'Efectivo (caja)';
