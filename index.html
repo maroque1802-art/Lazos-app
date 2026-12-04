@@ -605,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '8.1';
+const APP_VERSION = '8.2';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -2872,10 +2872,10 @@ async function guardarCierrePeriodo(o, g, r, bolsa, nota){
       numero,
       periodo_inicio: dmyAIso(formatDMY(o.desde)),
       periodo_fin:    dmyAIso(formatDMY(o.hasta)),
-      datos: {version: 1, periodo: g.periodo, interes: g.interes, cartera: g.cartera,
-              disponible: g.disponible, arrastre: g.arrastre, socios: g.socios,
-              colocado: g.colocado, prestamosNuevos: g.prestamosNuevos,
-              porSocio: g.porSocio, reparto: r},
+      /* Se guarda el calculo ENTERO, no una seleccion: el papel necesita los
+         gastos, el arqueo y el capital de cada socio, y una foto a la que le
+         falten piezas no se puede volver a imprimir igual. */
+      datos: Object.assign({version: 1}, g, {reparto: r}),
       utilidad: Math.round(r.base),
       reserva: Math.round(r.reserva),
       repartible: Math.round(r.repartible),
@@ -2908,10 +2908,14 @@ async function guardarCierrePeriodo(o, g, r, bolsa, nota){
   }, () => 'Cierre ' + numero + ' guardado. El periodo nuevo arranca al día siguiente.');
 }
 
-/* El borrador del cierre de periodo, para llevarlo a la junta en papel.
-   Dice BORRADOR en grande a proposito: mientras no se guarde, esto no es un
-   cierre, es una propuesta. */
-function construirPdfCierrePeriodo(g, r){
+/* El papel del cierre, para archivarlo y llevarlo a la junta.
+
+   Se imprime SIEMPRE desde un cierre ya guardado, nunca desde la pantalla de
+   antes de guardar: un papel que dijera lo mismo que el documento de verdad
+   pero sin numero es justo lo que despues nadie puede distinguir. Por eso
+   lleva su consecutivo arriba y sale de las cifras guardadas, no de un
+   calculo nuevo. */
+function construirPdfCierrePeriodo(g, r, numero){
   const pageW = 612, pageH = 792, margen = 54;
   const c = pdfLienzo(pageW, pageH, margen);
   const VERDE = '0.05 0.37 0.24 rg', NEGRO = '0 0 0 rg', GRIS = '0.34 0.42 0.38 rg';
@@ -2945,8 +2949,8 @@ function construirPdfCierrePeriodo(g, r){
           + '  ·  ' + g.periodo.dias + ' dias', 9, 'F1', margen);
   c.ops.push(NEGRO); c.bajar(18);
 
-  c.ops.push(ROJO);
-  c.texto('BORRADOR - no esta guardado', 11, 'F2', margen);
+  c.ops.push(VERDE);
+  c.texto(numero || '', 12, 'F2', margen);
   c.ops.push(NEGRO); c.bajar(16);
   parrafo('No es borron y cuenta nueva. Los saldos siguen igual: un prestamo '
         + 'que todavia debe, sigue debiendo lo mismo el dia despues del '
@@ -3121,12 +3125,20 @@ function construirPdfCierrePeriodo(g, r){
   return c.build();
 }
 
-function abrirPdfCierrePeriodo(){
-  const o = opcionesDelCierre();
-  const g = calcularCierrePeriodo(o.desde, o.hasta);
-  const r = repartoDelCierre(g, o);
-  const nombre = 'Cierre_borrador_' + formatDMY(o.hasta).replace(/\//g, '-') + '.pdf';
-  return entregarPdf(() => construirPdfCierrePeriodo(g, r), nombre, 'el borrador del cierre');
+/* Las cifras salen del cierre guardado, nunca de un calculo nuevo: si manana
+   se corrige un abono viejo, el papel del cierre tiene que seguir diciendo lo
+   que se vio ese dia. Mismo trato que el corte mensual. */
+function abrirPdfCierrePeriodo(numero){
+  const c = CIERRES_PERIODO.find(x => x.numero === numero);
+  if(!c) return;
+  const g = c.datos || {};
+  const r = g.reparto || {};
+  if(!g.interes || !g.cartera){
+    toast('Este cierre no trae cifras guardadas.');
+    return;
+  }
+  return entregarPdf(() => construirPdfCierrePeriodo(g, r, c.numero),
+                     'Cierre_' + c.numero + '.pdf', 'el cierre ' + c.numero);
 }
 
 function construirPdfCorte(m, mio){
@@ -6819,13 +6831,12 @@ function renderCabeceraCierre(o, aviso, dias){
   return `
   <div class="card">
     <h2>Cierre de periodo</h2>
-    <div class="notice"><b>Esto es un cierre de práctica.</b> Calcula, muestra
-      y se puede imprimir, pero <b>no guarda nada</b> ni le toca el capital a
-      nadie. Corrélo las veces que haga falta.</div>
-
     <p class="muted">No es borrón y cuenta nueva. Los saldos siguen igual: un
       préstamo de julio que todavía debe, sigue debiendo lo mismo el día
       después del cierre. Lo único que se mueve es el patrimonio.</p>
+
+    <p class="muted">Mientras no le des a guardar, acá no se escribe nada:
+      mové las fechas y los montos las veces que haga falta.</p>
 
     <div class="cifras">
       <div class=""><span class="k">El periodo arranca el<br><small>${ultimo
@@ -6863,6 +6874,7 @@ function renderCierreFirmeModal(){
       <h4>Lo que se va a anotar</h4>
       <div class="cifras">
         <div class=""><span class="k">${r.etiquetaBase}</span><span class="v">${formatMoney(r.base)}</span></div>
+        ${r.gastos ? `<div class=""><span class="k">Gastos que pagó Lazos</span><span class="v">− ${formatMoney(r.gastos)}</span></div>` : ''}
         <div class=""><span class="k">Reserva aplicada<br><small>${r.pctReserva.toFixed(1)}% de lo pactado${r.pasaLaReserva ? ' · por debajo de la sugerida' : ''}</small></span><span class="v">− ${formatMoney(r.reserva)}</span></div>
         <div class="fuerte"><span class="k">A cada uno de los ${g.socios} socios</span><span class="v">${formatMoney(r.porSocio)}</span></div>
         <div class=""><span class="k">Retira cada socio<br><small>${r.retiroTotal > 0 ? (o.bolsa === 'efectivo' ? 'de la caja' : 'del banco') : 'nadie retira'}</small></span><span class="v">− ${formatMoney(r.retiroPorSocio)}</span></div>
@@ -6884,6 +6896,10 @@ function renderCierreFirmeModal(){
 
       <div class="notice">Después de guardar, el periodo nuevo arranca el
         <b>${formatDMY(siguiente)}</b>.</div>
+
+      <div class="notice warn">Esto <b>no se deshace</b> desde la aplicación.
+        El cierre queda con su número y en la bitácora, a nombre de quien lo
+        guardó.</div>
 
       <div class="modal-pie">
         <button class="btn btn-primary" data-action="guardar-cierre-periodo">Sí, cerrar el periodo</button>
@@ -7082,7 +7098,6 @@ function renderCierrePeriodo(){
     </div>
 
     <div class="no-print" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px;">
-      <button class="btn btn-primary" data-action="pdf-cierre-periodo">Imprimir el borrador</button>
       <button class="btn btn-ghost" data-action="reiniciar-cierre">Volver a lo sugerido</button>
     </div>
   </div>
@@ -7096,7 +7111,9 @@ function renderCierrePeriodo(){
       <p class="muted">Guardar el cierre no toca ningún saldo. Anota la foto
         del periodo, le asigna a cada socio su parte y, si hay retiro, lo
         descuenta de la caja. A partir de ahí el periodo nuevo arranca el día
-        siguiente, y esta pantalla ya no deja volver atrás de esa fecha.</p>
+        siguiente, y esta pantalla ya no deja volver atrás de esa fecha.
+        <b>Queda en la bitácora</b>, con su número y a nombre de quien lo
+        guardó. El papel se imprime después, desde el cierre guardado.</p>
       ${r.retiroTotal > 0 ? `<div class="field">
         <label for="ci-bolsa">¿De dónde sale el retiro?</label>
         <select id="ci-bolsa">
@@ -7113,6 +7130,19 @@ function renderCierrePeriodo(){
         <button class="btn btn-primary" data-action="confirmar-cierre-periodo">Guardar el cierre en firme</button>
       </div>`}
   </div>
+
+  ${CIERRES_PERIODO.length ? `
+  <div class="card">
+    <h3>Cierres guardados</h3>
+    <div class="cifras">
+      ${CIERRES_PERIODO.slice().reverse().map(c => `
+      <div class=""><span class="k">${escapaHtml(c.numero)}<br><small>del ${c.periodoInicio} al ${c.periodoFin}${c.nota ? ' · ' + escapaHtml(c.nota) : ''}</small></span><span class="v">${formatMoney(c.repartible)}<small>${formatMoney(c.retirado)} retirados</small></span></div>`).join('')}
+    </div>
+    <div class="no-print" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px;">
+      ${CIERRES_PERIODO.slice().reverse().map(c => `
+      <button class="btn btn-ghost btn-sm" data-action="pdf-cierre-periodo" data-numero="${escapaHtml(c.numero)}">Imprimir ${escapaHtml(c.numero)}</button>`).join('')}
+    </div>
+  </div>` : ''}
 
   <div class="card">
     <h3>Lo que cada socio puso y cobró</h3>
@@ -7777,7 +7807,7 @@ document.addEventListener('click', async function(e){
                     bolsa:'efectivo', nota:''};
     render(); return;
   }
-  if(action==='pdf-cierre-periodo'){ abrirPdfCierrePeriodo(); return; }
+  if(action==='pdf-cierre-periodo'){ abrirPdfCierrePeriodo(t.dataset.numero); return; }
   if(action==='confirmar-cierre-periodo'){ STATE.modal = {type:'cierre-firme'}; render(); return; }
   if(action==='guardar-cierre-periodo'){
     t.disabled = true; t.textContent = 'Guardando...';
