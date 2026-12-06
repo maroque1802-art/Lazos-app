@@ -605,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '8.4';
+const APP_VERSION = '8.5';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -2863,66 +2863,41 @@ async function marcarLeido(mensajeId){
    despues de restarle el retiro. Anotarla seria contar dos veces lo mismo. */
 async function guardarCierrePeriodo(o, g, r, bolsa, nota){
   if(!HAY_CIERRE_PERIODO){
-    toast('Falta aplicar la migración 0016 en Supabase. Mientras tanto el cierre se puede calcular e imprimir, pero no guardar.');
+    toast('Falta aplicar la migración 0016 en Supabase. Mientras tanto el cierre se puede calcular, pero no guardar.');
     return;
   }
   let numero = '';
   await conGuardado(async () => {
-    const { data: num, error: eNum } = await sb.rpc('siguiente_cierre_periodo');
-    if(eNum) throw eNum;
-    numero = num;
+    /* Una sola llamada, una sola transaccion: la funcion escribe el cierre y
+       los movimientos de capital juntos, o no escribe nada.
 
-    const { data: fila, error } = await sb.from('cierres_periodo').insert({
-      numero,
-      periodo_inicio: dmyAIso(formatDMY(o.desde)),
-      periodo_fin:    dmyAIso(formatDMY(o.hasta)),
-      /* Se guarda el calculo ENTERO, no una seleccion: el papel necesita los
-         gastos, el arqueo y el capital de cada socio, y una foto a la que le
-         falten piezas no se puede volver a imprimir igual. */
-      datos: Object.assign({version: 1}, g, {reparto: r}),
-      utilidad: Math.round(r.base),
-      reserva: Math.round(r.reserva),
-      repartible: Math.round(r.repartible),
-      retirado: Math.round(r.retiroTotal),
-      capitalizado: Math.round(r.capitalizado),
-      nota: nota || '',
-      creado_por: 'Administrador'
-    }).select('id').single();
-    if(error) throw error;
+       Antes eran dos llamadas seguidas, y entre una y otra no habia nada que
+       las atara: la primera version del cierre real escribio la cabecera y
+       no los movimientos. Un deshacer en la aplicacion cubre el caso
+       conocido, pero el deshacer tambien puede fallar, y entre las dos
+       llamadas caben una red que se cae o un telefono sin bateria.
 
-    const fecha = dmyAIso(formatDMY(o.hasta));
-    /* TODAS las filas del lote llevan las MISMAS claves, aunque algunas vayan
-       en nulo. PostgREST rechaza un lote con objetos de claves distintas, y
-       rechaza el lote entero: la primera version mandaba las de utilidad con
-       `nota` y sin `bolsa`, y las de retiro al reves, asi que no se escribio
-       ni una sola y el cierre quedo a medias. */
-    const movimiento = (socioId, tipo, monto, bolsaDe, nota) => ({
-      cierre_id: fila.id, socio_id: socioId, fecha, tipo, monto,
-      bolsa: bolsaDe || null, nota: nota || '', creado_por: 'Administrador'
+       Los totales de la cabecera los calcula la funcion con lo que acaba de
+       escribir, no con lo que le mandamos: asi no pueden discrepar. */
+    const { data, error } = await sb.rpc('guardar_cierre_periodo', {
+      p_inicio: dmyAIso(formatDMY(o.desde)),
+      p_fin:    dmyAIso(formatDMY(o.hasta)),
+      p_datos:  Object.assign({version: 1}, g, {reparto: r}),
+      p_utilidad: Math.round(r.base),
+      p_reserva:  Math.round(r.reserva),
+      p_por_socio: Math.round(r.porSocio),
+      p_retiro_por_socio: Math.round(r.retiroPorSocio),
+      p_bolsa: r.retiroPorSocio > 0 ? bolsa : null,
+      p_nota:  nota || ''
     });
-    const filas = [];
-    SEED.socios.forEach(so => {
-      /* Va con su signo: un periodo con perdida le BAJA el capital a cada
-         socio, y eso tambien hay que poder anotarlo. */
-      if(r.porSocio !== 0){
-        filas.push(movimiento(so.id, 'utilidad_asignada', r.porSocio, null,
-                              r.porSocio < 0 ? 'Pérdida del periodo' : ''));
-      }
-      if(r.retiroPorSocio > 0){
-        filas.push(movimiento(so.id, 'retiro', r.retiroPorSocio, bolsa, ''));
-      }
-    });
-    if(filas.length){
-      const { error: e2 } = await sb.from('movimientos_capital').insert(filas);
-      /* Si los movimientos no entran, el cierre no puede quedarse solo: una
-         fila de cierres_periodo sin su patrimonio es peor que no tener nada,
-         porque mueve la fecha de arranque del periodo siguiente y parece
-         hecho. Se deshace y se avisa. */
-      if(e2){
-        await sb.from('cierres_periodo').delete().eq('id', fila.id);
-        throw e2;
-      }
+    /* Si la 0017 todavia no esta aplicada, la funcion no existe y el aviso de
+       PostgREST no le dice nada a nadie. Mas vale decirlo con nombre: no se
+       escribio nada, y se sabe que hacer. */
+    if(error && error.code === 'PGRST202'){
+      throw new Error('Falta aplicar la migración 0017 en Supabase. No se guardó nada.');
     }
+    if(error) throw error;
+    numero = data;
   }, () => 'Cierre ' + numero + ' guardado. El periodo nuevo arranca al día siguiente.');
 }
 
