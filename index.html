@@ -605,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '8.3';
+const APP_VERSION = '8.4';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -1728,7 +1728,11 @@ function resumenPorSocio(){
     const ps = SEED.prestamos.filter(p=>p.socio===s.nombre);
     const capNoCanc = ps.filter(p=>calcEstado(p)!=='Cancelado').reduce((a,p)=>a+p.monto,0);
     const saldo = ps.reduce((a,p)=>a+saldoConfirmado(p),0);
-    return {socio:s.nombre, prestamos:ps.length, capital:capNoCanc, saldo};
+    /* Ojo con los dos "capital": `capital` es el que este socio tiene
+       COLOCADO en la calle, y `capitalSocio` es el suyo propio, el que puso y
+       el que le fueron dejando los cierres. No son lo mismo. */
+    return {socio:s.nombre, prestamos:ps.length, capital:capNoCanc, saldo,
+            capitalSocio: capitalDeSocio(s.id)};
   });
 }
 
@@ -3281,7 +3285,7 @@ function construirPdfCorte(m, mio){
     fila('De eso, vencido', pdfMoney(mio.saldoVencido));
     fila('Cobraste en el mes', pdfMoney(mio.cobradoMes));
     fila('Interes que aporto tu cartera', pdfMoney(mio.interesCobradoAcum));
-    fila('Tu capital inicial', pdfMoney(mio.capitalInicial));
+    fila('Tu capital', pdfMoney(mio.capitalInicial));
     if(g.utilidad) fila('Tu parte de la utilidad', pdfMoney(g.utilidad.porSocio), true);
     c.bajar(4);
     pdfEnvolver('Lo que aporto tu cartera no es lo que ganas. Los intereses '
@@ -3462,7 +3466,11 @@ function calcularCorteMensual(anio, mes){
   let saldoVencido = 0, vigentes = 0, vencidos = 0, cancelados = 0, provision = 0;
   const porSocio = {};
   SEED.socios.forEach(so => { porSocio[so.nombre] = {
-    socio: so.nombre, socioId: so.id, capitalInicial: so.capital,
+    /* Despues de un cierre, el capital de un socio ya no es el inicial: le
+       entro su parte de la utilidad y le salio lo que retiro. Mandarle "tu
+       capital inicial" meses despues es mandarle un numero que dejo de ser
+       cierto. */
+    socio: so.nombre, socioId: so.id, capitalInicial: capitalDeSocio(so.id, hasta),
     prestamos: 0, saldo: 0, saldoVencido: 0, colocadoMes: 0,
     cobradoMes: 0, interesCobradoMes: 0, interesCobradoAcum: 0, provision: 0
   }; });
@@ -3963,7 +3971,7 @@ function renderCifrasCorte(g, mio){
       <div class=""><span class="k">De eso, vencido</span><span class="v">${formatMoney(mio.saldoVencido)}</span></div>
       <div class=""><span class="k">Cobraste en el mes</span><span class="v">${formatMoney(mio.cobradoMes)}</span></div>
       <div class=""><span class="k">Interés que aportó tu cartera</span><span class="v">${formatMoney(mio.interesCobradoAcum)}</span></div>
-      <div class=""><span class="k">Tu capital inicial</span><span class="v">${formatMoney(mio.capitalInicial)}</span></div>
+      <div class=""><span class="k">Tu capital</span><span class="v">${formatMoney(mio.capitalInicial)}</span></div>
       <div class="fuerte"><span class="k">Tu parte de la utilidad</span><span class="v">${formatMoney(g.utilidad.porSocio)}</span></div>
       </div>
       <p class="muted" style="font-size:12.5px;">
@@ -6100,8 +6108,8 @@ function renderTablero(){
   <div class="card">
     <h3>Por socio responsable</h3>
     <div class="table-wrap"><table>
-      <thead><tr><th>Socio</th><th>Préstamos</th><th>Capital prestado (no cancelados)</th><th>Saldo por cobrar</th></tr></thead>
-      <tbody>${porSocio.map(s=>`<tr style="cursor:pointer" data-action="prestamos-del-socio" data-socio="${escapaHtml(s.socio)}" title="Ver los préstamos de ${escapaHtml(s.socio)}"><td data-col="Socio">${s.socio}</td><td data-col="Préstamos">${s.prestamos}</td><td data-col="Capital prestado">${formatMoney(s.capital)}</td><td data-col="Saldo por cobrar">${formatMoney(s.saldo)}</td></tr>`).join('')}</tbody>
+      <thead><tr><th>Socio</th><th>Su capital</th><th>Préstamos</th><th>Capital prestado (no cancelados)</th><th>Saldo por cobrar</th></tr></thead>
+      <tbody>${porSocio.map(s=>`<tr style="cursor:pointer" data-action="prestamos-del-socio" data-socio="${escapaHtml(s.socio)}" title="Ver los préstamos de ${escapaHtml(s.socio)}"><td data-col="Socio">${s.socio}</td><td data-col="Su capital">${formatMoney(s.capitalSocio)}</td><td data-col="Préstamos">${s.prestamos}</td><td data-col="Capital prestado">${formatMoney(s.capital)}</td><td data-col="Saldo por cobrar">${formatMoney(s.saldo)}</td></tr>`).join('')}</tbody>
     </table></div>
   </div>`;
 }
@@ -6739,8 +6747,8 @@ function renderTablaResumen(){
     </tbody></table></div>
     <h3 style="margin-top:16px;">Por socio responsable</h3>
     <div class="table-wrap"><table>
-      <thead><tr><th>Socio</th><th>Préstamos</th><th>Capital prestado (no cancelados)</th><th>Saldo por cobrar</th></tr></thead>
-      <tbody>${porSocio.map(s=>`<tr style="cursor:pointer" data-action="prestamos-del-socio" data-socio="${escapaHtml(s.socio)}" title="Ver los préstamos de ${escapaHtml(s.socio)}"><td data-col="Socio">${s.socio}</td><td data-col="Préstamos">${s.prestamos}</td><td data-col="Capital prestado">${formatMoney(s.capital)}</td><td data-col="Saldo por cobrar">${formatMoney(s.saldo)}</td></tr>`).join('')}</tbody>
+      <thead><tr><th>Socio</th><th>Su capital</th><th>Préstamos</th><th>Capital prestado (no cancelados)</th><th>Saldo por cobrar</th></tr></thead>
+      <tbody>${porSocio.map(s=>`<tr style="cursor:pointer" data-action="prestamos-del-socio" data-socio="${escapaHtml(s.socio)}" title="Ver los préstamos de ${escapaHtml(s.socio)}"><td data-col="Socio">${s.socio}</td><td data-col="Su capital">${formatMoney(s.capitalSocio)}</td><td data-col="Préstamos">${s.prestamos}</td><td data-col="Capital prestado">${formatMoney(s.capital)}</td><td data-col="Saldo por cobrar">${formatMoney(s.saldo)}</td></tr>`).join('')}</tbody>
     </table></div>`;
 }
 
