@@ -605,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '8.2';
+const APP_VERSION = '8.3';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -2887,23 +2887,37 @@ async function guardarCierrePeriodo(o, g, r, bolsa, nota){
     if(error) throw error;
 
     const fecha = dmyAIso(formatDMY(o.hasta));
+    /* TODAS las filas del lote llevan las MISMAS claves, aunque algunas vayan
+       en nulo. PostgREST rechaza un lote con objetos de claves distintas, y
+       rechaza el lote entero: la primera version mandaba las de utilidad con
+       `nota` y sin `bolsa`, y las de retiro al reves, asi que no se escribio
+       ni una sola y el cierre quedo a medias. */
+    const movimiento = (socioId, tipo, monto, bolsaDe, nota) => ({
+      cierre_id: fila.id, socio_id: socioId, fecha, tipo, monto,
+      bolsa: bolsaDe || null, nota: nota || '', creado_por: 'Administrador'
+    });
     const filas = [];
     SEED.socios.forEach(so => {
       /* Va con su signo: un periodo con perdida le BAJA el capital a cada
          socio, y eso tambien hay que poder anotarlo. */
       if(r.porSocio !== 0){
-        filas.push({cierre_id: fila.id, socio_id: so.id, fecha,
-                    tipo: 'utilidad_asignada', monto: r.porSocio,
-                    nota: r.porSocio < 0 ? 'Pérdida del periodo' : ''});
+        filas.push(movimiento(so.id, 'utilidad_asignada', r.porSocio, null,
+                              r.porSocio < 0 ? 'Pérdida del periodo' : ''));
       }
       if(r.retiroPorSocio > 0){
-        filas.push({cierre_id: fila.id, socio_id: so.id, fecha,
-                    tipo: 'retiro', monto: r.retiroPorSocio, bolsa});
+        filas.push(movimiento(so.id, 'retiro', r.retiroPorSocio, bolsa, ''));
       }
     });
     if(filas.length){
       const { error: e2 } = await sb.from('movimientos_capital').insert(filas);
-      if(e2) throw e2;
+      /* Si los movimientos no entran, el cierre no puede quedarse solo: una
+         fila de cierres_periodo sin su patrimonio es peor que no tener nada,
+         porque mueve la fecha de arranque del periodo siguiente y parece
+         hecho. Se deshace y se avisa. */
+      if(e2){
+        await sb.from('cierres_periodo').delete().eq('id', fila.id);
+        throw e2;
+      }
     }
   }, () => 'Cierre ' + numero + ' guardado. El periodo nuevo arranca al día siguiente.');
 }
@@ -6706,19 +6720,22 @@ function renderTablaResumen(){
   return `<div class="table-wrap"><table>
     <thead><tr><th>Indicador</th><th>Valor</th></tr></thead>
     <tbody>
-      <tr><td>Fecha inicial del período</td><td>${SEED.fechaInicial}</td></tr>
-      <tr><td>Capital total de los socios</td><td>${formatMoney(capitalInicialTotal())}</td></tr>
-      <tr><td>Préstamos registrados</td><td>${r.totalPrestamos}</td></tr>
-      <tr><td>Préstamos vigentes</td><td>${r.vigentes}</td></tr>
-      <tr><td>Préstamos vencidos</td><td>${r.vencidos}</td></tr>
-      <tr><td>Préstamos cancelados</td><td>${r.cancelados}</td></tr>
-      <tr><td>Capital prestado en préstamos no cancelados</td><td>${formatMoney(r.capitalNoCancelado)}</td></tr>
-      <tr><td>Saldo total por cobrar (capital + intereses)</td><td>${formatMoney(r.saldoPorCobrar)}</td></tr>
-      <tr><td>Saldo en préstamos vencidos</td><td>${formatMoney(r.saldoVencido)}</td></tr>
-      <tr><td>Total abonado hasta hoy</td><td>${formatMoney(r.totalAbonadoHoy)}</td></tr>
-      <tr><td>Disponible en efectivo (caja)</td><td>${formatMoney(saldosDisponibles().efectivo)}</td></tr>
-      <tr><td>Disponible en bancos (transferencia / Sinpe)</td><td>${formatMoney(saldosDisponibles().bancos)}</td></tr>
-      <tr><td>Disponible total</td><td>${formatMoney(saldosDisponibles().total)}</td></tr>
+      <tr><td data-col="Indicador">Fecha inicial del período</td><td data-col="Valor">${SEED.fechaInicial}</td></tr>
+      <tr><td data-col="Indicador">Capital total de los socios</td><td data-col="Valor">${formatMoney(capitalDeTodos())}</td></tr>
+      ${capitalDeTodos() !== capitalInicialTotal() ? `
+      <tr><td data-col="Indicador">· de eso, aportado de su bolsa</td><td data-col="Valor">${formatMoney(capitalInicialTotal())}</td></tr>
+      <tr><td data-col="Indicador">· utilidades que se quedaron adentro</td><td data-col="Valor">${formatMoney(capitalDeTodos() - capitalInicialTotal())}</td></tr>` : ''}
+      <tr><td data-col="Indicador">Préstamos registrados</td><td data-col="Valor">${r.totalPrestamos}</td></tr>
+      <tr><td data-col="Indicador">Préstamos vigentes</td><td data-col="Valor">${r.vigentes}</td></tr>
+      <tr><td data-col="Indicador">Préstamos vencidos</td><td data-col="Valor">${r.vencidos}</td></tr>
+      <tr><td data-col="Indicador">Préstamos cancelados</td><td data-col="Valor">${r.cancelados}</td></tr>
+      <tr><td data-col="Indicador">Capital prestado en préstamos no cancelados</td><td data-col="Valor">${formatMoney(r.capitalNoCancelado)}</td></tr>
+      <tr><td data-col="Indicador">Saldo total por cobrar (capital + intereses)</td><td data-col="Valor">${formatMoney(r.saldoPorCobrar)}</td></tr>
+      <tr><td data-col="Indicador">Saldo en préstamos vencidos</td><td data-col="Valor">${formatMoney(r.saldoVencido)}</td></tr>
+      <tr><td data-col="Indicador">Total abonado hasta hoy</td><td data-col="Valor">${formatMoney(r.totalAbonadoHoy)}</td></tr>
+      <tr><td data-col="Indicador">Disponible en efectivo (caja)</td><td data-col="Valor">${formatMoney(saldosDisponibles().efectivo)}</td></tr>
+      <tr><td data-col="Indicador">Disponible en bancos (transferencia / Sinpe)</td><td data-col="Valor">${formatMoney(saldosDisponibles().bancos)}</td></tr>
+      <tr><td data-col="Indicador">Disponible total</td><td data-col="Valor">${formatMoney(saldosDisponibles().total)}</td></tr>
     </tbody></table></div>
     <h3 style="margin-top:16px;">Por socio responsable</h3>
     <div class="table-wrap"><table>
