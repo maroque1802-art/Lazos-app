@@ -605,7 +605,7 @@ const CONFIG = {
   saldoInicialEfectivo: 0
 };
 
-const APP_VERSION = '8.5';
+const APP_VERSION = '8.6';
 /* El enlace de recuperacion trae su llave en el hash de la direccion, y
    supabase-js lo consume y lo borra apenas arranca. Hay que copiarlo antes. */
 const HASH_INICIAL = location.hash || '';
@@ -1936,7 +1936,11 @@ function selloDeImpresion(){
 
 /* El pie va anclado abajo de CADA hoja, fuera del flujo del contenido: sin
    esto, en un cierre de dos páginas la segunda salía sin identificar. */
-function pdfOpsPie(pageW, margen, pagina, total){
+/* `nota` es la linea chica de abajo a la izquierda. Casi todos los papeles de
+   Lazos son de uso interno y lo dicen; el estado de cuenta no, porque se le
+   entrega al cliente, y un papel que se le da a alguien no puede ir rotulado
+   como que no es para el. */
+function pdfOpsPie(pageW, margen, pagina, total, nota){
   const gris = '0.45 0.45 0.45 rg';
   const linea = margen + 30;
   const fila1 = margen + 19;
@@ -1952,13 +1956,13 @@ function pdfOpsPie(pageW, margen, pagina, total){
     gris,
     txt('Lazos - Sistema de control de cartera', 6.5, 'F2', margen, fila1),
     der(`Pagina ${pagina} de ${total}`, 6.5, 'F1', fila1),
-    txt(`© ${new Date().getFullYear()} Lazos. Documento de uso interno.`, 6, 'F1', margen, fila2),
+    txt(`© ${new Date().getFullYear()} Lazos. ${nota || 'Documento de uso interno.'}`, 6, 'F1', margen, fila2),
     der('Impreso el ' + selloDeImpresion(), 6, 'F1', fila2),
     '0 0 0 rg', '0 0 0 RG', '0.55 w'
   ];
 }
 
-function pdfLienzo(pageW, pageH, margen){
+function pdfLienzo(pageW, pageH, margen, pieNota){
   const yInicial = pageH - margen - 16;
   // Deja libre la franja del pie: el contenido no debe montarse encima.
   const yPie = margen + 44;
@@ -2041,7 +2045,7 @@ function pdfLienzo(pageW, pageH, margen){
       const hojas = vivas.length ? vivas : [[]];
       const total = hojas.length;
       return ensamblarPdf(pageW, pageH, hojas.map((p, i) =>
-        marco.concat(p, pdfOpsPie(pageW, margen, i+1, total)).join('\n')));
+        marco.concat(p, pdfOpsPie(pageW, margen, i+1, total, pieNota)).join('\n')));
     }
   };
   return api;
@@ -2145,6 +2149,168 @@ function dibujarRecibo(r, reimpresion, pageH){
 
 /* Nota de reversion: el documento que justifica haber deshecho un abono ya
    aprobado. Lleva su propio consecutivo para poder archivarla y citarla. */
+/* ---------- Estado de cuenta ----------
+
+   El unico papel que le faltaba al cliente. Tenia el comprobante de cuando
+   recibio la plata y un recibo por cada pago, pero nada que dijera en una
+   hoja que debia, que ha pagado y que le queda.
+
+   Se arma de lo APROBADO y nada mas. Un abono reportado que el administrador
+   todavia no aprueba no baja el saldo aqui: el papel diria una cifra que la
+   caja no respalda. Si hay alguno en camino, lo dice aparte.
+
+   Un abono reversado tampoco cuenta, pero SI se muestra, tachado con su nota:
+   el cliente tiene su recibo en la mano y si el papel no lo menciona, parece
+   que se lo comieron. */
+function abonosDelEstado(p){
+  return MOVS
+    .filter(m => mismoId(m.prestamoId, p.id) && m.tipo !== 'reversa')
+    .slice()
+    .sort((a,b) => (parseDMY(a.fecha) - parseDMY(b.fecha)) || (a.seq||0) - (b.seq||0));
+}
+
+function construirPdfEstadoCuenta(p){
+  const hasta = todayCutoff();
+  const aprobados = movsAprobadosHasta(p.id, hasta);
+  const pagado   = aprobados.reduce((a,m) => a + m.monto, 0);
+  const rebajas  = aprobados.reduce((a,m) => a + (m.rebajaAplicada||0), 0);
+  const mora     = totalMoraAplicada(p.id);
+  const cargos   = totalOtrosCargos(p.id);
+  const total    = p.monto + p.intereses + mora + cargos;
+  const saldo    = Math.max(0, Math.round(total - pagado - rebajas));
+  const enCamino = movimientosPendientes(p.id).reduce((a,m) => a + m.monto, 0);
+  const filas    = abonosDelEstado(p);
+
+  return unaSolaHoja(alto => {
+    const pageW = 420, margen = 38;
+    const c = pdfLienzo(pageW, alto, margen, 'Estado de cuenta para el cliente.');
+    const VERDE = '0.05 0.37 0.24 rg', NEGRO = '0 0 0 rg', GRIS = '0.45 0.45 0.45 rg';
+    const ROJO = '0.72 0.11 0.11 rg';
+    const ancho = pageW - margen*2;
+
+    const linea = (k, v, fuerte) => {
+      c.asegurarEspacio(15);
+      c.texto(k, 8.5, fuerte ? 'F2' : 'F1', margen);
+      c.textoDerecha(v, 8.5, 'F2', pageW - margen);
+      c.bajar(13);
+    };
+    const titulo = t => {
+      c.asegurarEspacio(34); c.bajar(8);
+      c.ops.push(VERDE); c.texto(t, 9.5, 'F2', margen); c.ops.push(NEGRO);
+      c.bajar(6); c.linea(); c.bajar(12);
+    };
+    const parrafo = (t, size) => {
+      pdfEnvolver(t, ancho, size || 7.5).forEach(l => {
+        c.asegurarEspacio(11); c.texto(l, size || 7.5, 'F1', margen); c.bajar(10);
+      });
+      c.bajar(3);
+    };
+
+    c.logo(24); c.bajar(36);
+    c.ops.push(VERDE); c.texto('Estado de cuenta', 15, 'F2', margen); c.ops.push(NEGRO);
+    c.bajar(16);
+    c.ops.push(GRIS);
+    c.texto('Al ' + formatDMY(hasta), 8, 'F1', margen);
+    c.ops.push(NEGRO); c.bajar(14);
+    c.linea(); c.bajar(16);
+
+    linea('Cliente', p.cliente, true);
+    linea('N de prestamo', String(p.id));
+    linea('Fecha del prestamo', p.fecha);
+    linea('Plazo', p.plazo + (p.plazo === 1 ? ' mes' : ' meses'));
+
+    titulo('LO QUE SE PACTO');
+    linea('Monto prestado', pdfMoney(p.monto));
+    linea('Intereses', pdfMoney(p.intereses));
+    if(cargos) linea('Otros cobros trasladados', pdfMoney(cargos));
+    if(mora)   linea('Mora por atraso', pdfMoney(mora));
+    linea('Total a pagar', pdfMoney(total), true);
+
+    titulo('LO QUE SE HA PAGADO');
+    if(!filas.length){
+      parrafo('Todavia no se ha registrado ningun abono.', 8);
+    } else {
+      c.asegurarEspacio(14);
+      c.texto('Fecha', 7.5, 'F2', margen);
+      c.texto('Recibo', 7.5, 'F2', margen + 78);
+      c.textoDerecha('Monto', 7.5, 'F2', pageW - margen);
+      c.bajar(12);
+      filas.forEach(m => {
+        const vale = esAprobado(m) && !m.reversadoPorId;
+        c.asegurarEspacio(13);
+        if(!vale) c.ops.push(GRIS);
+        c.texto(m.fecha, 7.5, 'F1', margen);
+        c.texto(m.reciboNumero || '-', 7.5, 'F1', margen + 78);
+        c.textoDerecha(pdfMoney(m.monto), 7.5, vale ? 'F2' : 'F1', pageW - margen);
+        c.bajar(10);
+        if(!vale){
+          c.texto('   ' + (m.reversadoPorId ? 'anulado, no cuenta'
+                                            : 'reportado, falta confirmarlo'), 7, 'F1', margen);
+          c.ops.push(NEGRO);
+          c.bajar(11);
+        }
+        if(m.rebajaAplicada){
+          c.texto('   rebaja por pronto pago', 7, 'F1', margen);
+          c.textoDerecha(pdfMoney(m.rebajaAplicada), 7, 'F1', pageW - margen);
+          c.bajar(11);
+        }
+      });
+      c.bajar(2); c.linea(); c.bajar(12);
+      linea('Total abonado', pdfMoney(pagado), true);
+      if(rebajas) linea('Rebajas por pronto pago', pdfMoney(rebajas), true);
+    }
+
+    titulo('LO QUE QUEDA');
+    c.asegurarEspacio(26);
+    c.texto('Saldo pendiente', 11, 'F2', margen);
+    c.textoDerecha(pdfMoney(saldo), 14, 'F2', pageW - margen);
+    c.bajar(18);
+
+    if(saldo <= 0){
+      c.ops.push(VERDE);
+      parrafo('Este prestamo esta CANCELADO. No queda nada pendiente.', 8.5);
+      c.ops.push(NEGRO);
+    } else {
+      const venc = parseDMY(p.vencimiento);
+      const atraso = venc ? daysBetween(venc, hasta) : 0;
+      if(atraso > 0){
+        c.ops.push(ROJO);
+        linea('Vencio el', p.vencimiento + '   (' + atraso + (atraso === 1 ? ' dia' : ' dias') + ' de atraso)', true);
+        c.ops.push(NEGRO);
+        parrafo('Pasada la fecha de vencimiento se cobra ' + CONFIG.tasaMensual
+              + '% mensual de mora sobre el saldo, por cada mes cumplido de atraso.');
+      } else {
+        linea('Fecha de vencimiento', p.vencimiento, true);
+      }
+      if(enCamino){
+        parrafo('Hay ' + pdfMoney(enCamino) + ' reportados que todavia estan por '
+              + 'confirmar. Cuando se confirmen, el saldo baja por ese monto.');
+      }
+      parrafo('Puede abonar mas si asi lo desea, o menos si fuera necesario, '
+            + 'mientras complete el total antes de la fecha de vencimiento. '
+            + 'Cada abono lleva su recibo.');
+      parrafo('Si puede pagarlo todo antes, pida el calculo de cancelacion '
+            + 'anticipada: se cobran solo los intereses de los meses corridos, '
+            + 'asi que termina pagando menos.');
+    }
+
+    c.bajar(6);
+    c.ops.push(GRIS);
+    parrafo('Este documento refleja lo registrado en Lazos al ' + formatDMY(hasta)
+          + '. Si no coincide con sus recibos, avisenos.', 7);
+    c.ops.push(NEGRO);
+    return c;
+  }, 620);
+}
+
+function abrirPdfEstadoCuenta(prestamoId){
+  const p = prestamoById(prestamoId);
+  if(!p) return;
+  const nombre = 'Estado_de_cuenta_' + String(p.id) + '.pdf';
+  return entregarPdf(() => construirPdfEstadoCuenta(p), nombre,
+                     'el estado de cuenta de ' + p.cliente);
+}
+
 function construirPdfReversa(rev, original, recibo){
   return unaSolaHoja(alto => dibujarReversa(rev, original, recibo, alto), 460);
 }
@@ -4951,8 +5117,12 @@ function renderDetalle(id, esAdmin){
       ${pillEstado(estado)}
     </div>
     ${estado!=='Cancelado' ? `<button class="btn btn-accent btn-block no-print" style="margin:12px 0;" data-action="goto" data-screen="${esAdmin?'registrarSocio':'registrar'}" data-preselect="${p.id}">➕ Registrar abono para este préstamo</button>` : ''}
-    <button class="btn btn-ghost btn-sm no-print" style="margin-bottom:10px;"
-      data-action="pdf-desembolso" data-prestamo="${p.id}" data-reimpresion="1">Comprobante de entrega (PDF)</button>
+    <div class="no-print" style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+      <button class="btn btn-primary btn-sm"
+        data-action="pdf-estado-cuenta" data-prestamo="${p.id}">Estado de cuenta (PDF)</button>
+      <button class="btn btn-ghost btn-sm"
+        data-action="pdf-desembolso" data-prestamo="${p.id}" data-reimpresion="1">Comprobante de entrega (PDF)</button>
+    </div>
     <div class="kv"><span class="k">Saldo confirmado</span><span class="v" style="color:var(--danger)">${formatMoney(saldo)}</span></div>
     <div class="kv"><span class="k">Total a pagar</span><span class="v">${formatMoney(totalAPagar(p))}</span></div>
     ${totalOtrosCargos(p.id) ? `<div class="kv"><span class="k">Otros cobros</span><span class="v">${formatMoney(totalOtrosCargos(p.id))}</span></div>` : ''}
@@ -7796,6 +7966,7 @@ document.addEventListener('click', async function(e){
     render(); return;
   }
   if(action==='pdf-desembolso'){ abrirPdfDesembolso(t.dataset.prestamo, t.dataset.reimpresion==='1'); return; }
+  if(action==='pdf-estado-cuenta'){ abrirPdfEstadoCuenta(t.dataset.prestamo); return; }
   if(action==='usar-retiro-sugerido'){
     const o = opcionesDelCierre();
     const g = calcularCierrePeriodo(o.desde, o.hasta);
